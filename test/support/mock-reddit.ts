@@ -1,13 +1,16 @@
 // fake reddit for the unit tests, records every request and answers with whatever the handler returns
+import {createHash} from "node:crypto"
 import http from "node:http"
 import type {AddressInfo} from "node:net"
-import {Snooper, formatId, parseId, type Endpoints, type SnooperOptions} from "../../src/index.ts"
+import type {Duplex} from "node:stream"
+import {Snooper, formatId, parseId, type Auth, type Endpoints, type SnooperOptions} from "../../src/index.ts"
 
 export interface MockRequest {
     method: string
     url: URL
     headers: http.IncomingHttpHeaders
     body: string
+    raw: Buffer
     at: number
 }
 
@@ -39,14 +42,16 @@ export function mockServer(handler: Handler): Promise<MockServer> {
     }
 
     server.on("request", (req, res) => {
-        let body = ""
-        req.on("data", (chunk) => body += chunk)
+        const chunks: Buffer[] = []
+        req.on("data", (chunk: Buffer) => chunks.push(chunk))
         req.on("end", async () => {
+            const raw = Buffer.concat(chunks)
             const request: MockRequest = {
                 method:  req.method ?? "GET",
                 url:     new URL(req.url ?? "/", "http://localhost"),
                 headers: req.headers,
-                body:    body,
+                body:    raw.toString(),
+                raw:     raw,
                 at:      Date.now()
             }
             mock.requests.push(request)
@@ -100,8 +105,8 @@ export async function mockReddit(www: Handler, oauth?: Handler): Promise<MockRed
 export const tokenReply: MockReply = {status: 200, body: {access_token: "abc123", token_type: "bearer", expires_in: 3600, scope: "*"}}
 
 // snooper pointed at the fake reddit with no waiting between requests, logged out unless auth is passed
-export function testSnooper(reddit: MockReddit, extra: SnooperOptions = {}): Snooper {
-    return new Snooper({
+export function testSnooper<A extends Auth | undefined = undefined>(reddit: MockReddit, extra: SnooperOptions<A> = {}): Snooper<A> {
+    return new Snooper<A>({
         endpoints:               reddit.endpoints,
         requestsPerMinute:       Infinity,
         publicRequestsPerMinute: Infinity,
@@ -187,3 +192,54 @@ export class FakeIds {
         return null
     }
 }
+
+export interface MockWebSocket {
+    url: string // ws://127.0.0.1:port/
+    connections: string[] // paths that connected
+    close(): Promise<void>
+}
+
+// just enough of a websocket server for reddit's media updates: on connect it sends `message` once
+// (as json, after delayMs) or nothing at all when it's null
+export function mockWebSocket(message: unknown, delayMs = 10): Promise<MockWebSocket> {
+    const server = http.createServer((req, res) => res.writeHead(426).end())
+    const sockets = new Set<Duplex>()
+    const mock: MockWebSocket = {
+        url:         "",
+        connections: [],
+        close:       () => new Promise((resolve) => {
+            for (const socket of sockets) socket.destroy()
+            server.close(() => resolve())
+        })
+    }
+
+    server.on("upgrade", (req, socket: Duplex) => {
+        mock.connections.push(req.url ?? "/")
+        sockets.add(socket)
+        socket.on("error", () => {})
+        socket.on("data", () => {}) // the client's close frame, don't care
+        const accept = createHash("sha1").update(req.headers["sec-websocket-key"] + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").digest("base64")
+        socket.write(["HTTP/1.1 101 Switching Protocols", "Upgrade: websocket", "Connection: Upgrade", `Sec-WebSocket-Accept: ${accept}`, "", ""].join("\r\n"))
+        if (message === null) return
+
+        setTimeout(() => {
+            // one unmasked text frame, server to client
+            const payload = Buffer.from(JSON.stringify(message))
+            const header = payload.length < 126
+                ? Buffer.from([0x81, payload.length])
+                : Buffer.from([0x81, 126, payload.length >> 8, payload.length & 0xff])
+            if (!socket.destroyed) socket.write(Buffer.concat([header, payload]))
+        }, delayMs)
+    })
+
+    return new Promise((resolve) => {
+        server.listen(0, "127.0.0.1", () => {
+            mock.url = `ws://127.0.0.1:${(server.address() as AddressInfo).port}/`
+            resolve(mock)
+        })
+    })
+}
+
+// the smallest png there is (1x1), for image uploads
+export const PNG = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==", "base64")
+

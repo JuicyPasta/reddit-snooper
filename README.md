@@ -20,6 +20,8 @@ for await (const comment of snooper.watch.comments('all')) {
 - [What needs credentials](#what-needs-credentials)
 - [Watcher](#reddit-watcher-snooperwatch)
 - [How the sitewide watchers work](#how-the-sitewide-watchers-work)
+- [Posting](#posting-snooperpost)
+- [Getting a refresh token](#getting-a-refresh-token)
 - [Api](#reddit-api-snooperapi)
 - [Upgrading from 1.x](#upgrading-from-1x)
 
@@ -36,12 +38,13 @@ import {Snooper} from 'reddit-snooper' // or const {Snooper} = require('reddit-s
 
 const snooper = new Snooper({
     // appId and appSecret are enough for snooper.watch,
-    // username and password are only needed when your bot acts as a user (posting, voting, etc.)
+    // username and password (or a refreshToken) are only needed when your bot acts as a user (posting, voting, etc.)
     auth: {
         appId: 'reddit api app id',
         appSecret: 'reddit api secret',
         username: 'reddit_username',
         password: 'reddit password'
+        // or instead of username and password: refreshToken: '...'
     },
     userAgent: 'node:my-bot:v1.0.0 (by /u/your_username)', // OPTIONAL but reddit wants one in this format
 
@@ -65,7 +68,7 @@ Reddit reviews new apps now (their Responsible Builder Policy), so you might hav
 Reddit wants OAuth for pretty much everything now, caps each app at about 100 requests a minute and blocks logged out or generic looking clients a lot more than it used to.
 
 - watchers just need an appId and appSecret, snooper gets an app only token and watches through oauth.reddit.com. With no `auth` at all it falls back to the public .json pages (10 requests a minute), but Reddit blocks most of that traffic now and you'll get a 403 "blocked by network security" error.
-- snooper.api calls that act as your bot (commenting, voting, /api/v1/me, etc.) need username and password too, on a 'script' app. GETs without any credentials go to the public .json pages like the watchers do.
+- posting and anything else that acts as your bot (commenting, voting, /api/v1/me, etc.) needs a logged in account too: a `refreshToken` ([how](#getting-a-refresh-token)), or username and password on a 'script' app. GETs without any credentials go to the public .json pages like the watchers do.
 - set your own userAgent, something like `node:my-bot:v1.0.0 (by /u/your_username)`. The default one just says reddit-snooper.
 
 Snooper spaces requests out to stay under `requestsPerMinute`, reads Reddit's `x-ratelimit-*` headers and waits out 429s on its own. Watchers wait in line behind your own calls, so a busy watcher can't hold up your bot's replies.
@@ -169,11 +172,8 @@ for await (const comment of snooper.watch.comments('all')) {
     // post a reply, if you have retryRateLimitedActions set to true this comment will make
     // it through even if it takes 10+ minutes ('you are doing this too much!') otherwise
     // you get a RateLimitError
-    snooper.api.post('/api/comment', {
-        api_type: 'json',
-        text:     match[0] + ' = ' + factorial(Number(match[1])),
-        thing_id: comment.data.name
-    }).then(() => console.log('just replied to comment: ' + comment.data.name), console.error)
+    snooper.post.reply(comment, match[0] + ' = ' + factorial(Number(match[1])))
+        .then(() => console.log('just replied to comment: ' + comment.data.name), console.error)
 }
 ```
 
@@ -210,7 +210,89 @@ for await (const post of snooper.watch.posts('pics')) {
 }
 ```
 
-The examples read credentials from `REDDIT_APP_ID`, `REDDIT_APP_SECRET`, `REDDIT_USERNAME` and `REDDIT_PASSWORD`, and run straight through node: `node examples/new-pic-downloader.ts`.
+The examples read credentials from `REDDIT_APP_ID`, `REDDIT_APP_SECRET`, `REDDIT_USERNAME`, `REDDIT_PASSWORD` and `REDDIT_REFRESH_TOKEN`, and run straight through node: `node examples/new-pic-downloader.ts`.
+
+
+## Posting (snooper.post)
+Posting needs your bot logged in as an actual account: `auth` with a `refreshToken` (or username and password). With app only auth TypeScript won't even let you touch `snooper.post`, and in plain js it throws an `AuthError` before sending anything.
+
+``` ts
+const snooper = new Snooper({
+    auth: {appId: 'reddit api app id', appSecret: 'reddit api secret', refreshToken: 'see below'},
+    userAgent: 'node:my-bot:v1.0.0 (by /u/your_username)'
+})
+
+// a text post with flair
+const post = await snooper.post.text('LearnJapanese', {
+    title: 'I made a game for learning kanji compounds',
+    text: 'markdown goes here',
+    flairId: '...' // from snooper.post.flair('LearnJapanese')
+})
+console.log(post.url) // https://www.reddit.com/r/LearnJapanese/comments/abc123/i_made_a_game.../
+
+await snooper.post.link('subreddit', {title, url})                // resubmit: true if it's been posted there before
+await snooper.post.image('subreddit', {title, image: './pic.png'}) // a path or a Buffer, png jpeg or gif
+await snooper.post.gallery('subreddit', {title, images: ['./1.png', {image: './2.png', caption: 'the menu'}]})
+await snooper.post.crosspost('subreddit', {post: 't3_abc123'})     // keeps the original title unless you give it one
+
+// all of those take flairId, flairText, nsfw, spoiler and sendReplies (default true)
+
+const reply = await snooper.post.reply(post or comment or 't3_abc123', 'thanks for trying it')
+await snooper.post.edit(reply, 'thanks for trying it!')
+await snooper.post.delete(reply)
+```
+
+You get back `{id, name, url, permalink}`. Image posts take a few steps on reddit's side: snooper asks reddit where to upload, uploads the file there, submits the post, then waits on a websocket for reddit to say what the post turned into. If that takes longer than `websocketTimeoutMs` (30s) you get `{pending: true, userSubmittedPage}` instead, and the post usually shows up on your profile a little later.
+
+Posts, replies and edits don't get retried after a 5xx or a dropped connection. Reddit might have made the post before it fell over, and I'd rather it fail than post twice.
+
+### Before you post
+Subs remove a lot of posts on their own: no flair, a missing tag in the title, a link to the wrong site. Check first:
+
+``` ts
+const rules = await snooper.post.rules('LearnJapanese') // read the self promotion one
+const flair = await snooper.post.flair('LearnJapanese') // [{id, text, ...}]
+
+const {ok, problems} = await snooper.post.check('LearnJapanese', {title, text, flairId})
+if (!ok) console.log(problems) // [{field: 'flair', code: 'FLAIR_REQUIRED', message: 'the sub wants post flair...'}]
+```
+
+`check` goes through the sub's post requirements (title length, words it needs or bans in the title and text, required flair, title only subs, which sites you can link, gallery sizes) without posting anything. Every post also gets a quick check before snooper asks reddit anything: title there and under 300 characters (characters, not bytes, so a Japanese title gets all 300), a real url, 1 to 20 gallery images. Those throw a `ValidationError`.
+
+### When reddit says no
+``` ts
+import {RateLimitError, RedditError, ValidationError} from 'reddit-snooper'
+
+try {
+    await snooper.post.link('subreddit', {title, url})
+} catch (err) {
+    if (err instanceof RateLimitError) {
+        // 'you are doing that too much', err.retryAfterMs is how long. or set retryRateLimitedActions and it waits for you
+    } else if (err instanceof RedditError) {
+        // err.code is reddit's: SUBREDDIT_NOTALLOWED, NO_SELFS, NO_LINKS, BAD_URL, ALREADY_SUB,
+        // SUBMIT_VALIDATION_FLAIR_REQUIRED, TOO_LONG... and err.field says which field
+    } else if (err instanceof ValidationError) {
+        // caught before sending anything, err.problems
+    }
+}
+```
+
+## Getting a refresh token
+Password logins break once the account has 2FA on, and you probably don't want the bot's password sitting in a config file anyway. A refresh token sticks around until you revoke it. You only do this once:
+
+1. On the [app console](https://www.reddit.com/prefs/apps), set your app's redirect uri to `http://localhost:8080`. A 'script' app or an 'installed app' both work (installed apps don't have a secret, use `appSecret: ''`)
+2. Logged in as the bot account, open this with your app id in it:
+   `https://www.reddit.com/api/v1/authorize?client_id=YOUR_APP_ID&response_type=code&state=x&redirect_uri=http://localhost:8080&duration=permanent&scope=identity read submit edit flair`
+3. Hit allow. The browser goes to `http://localhost:8080/?state=x&code=...` and fails to load, that's fine, copy the code out of the address bar (minus a `#_` on the end if there is one)
+4. Trade the code for a refresh token in the next few minutes (installed apps: `-u 'YOUR_APP_ID:'`):
+``` bash
+curl -A 'node:my-bot:v1.0.0 (by /u/your_username)' -u 'YOUR_APP_ID:YOUR_APP_SECRET' \
+    -d 'grant_type=authorization_code&code=THE_CODE&redirect_uri=http://localhost:8080' \
+    https://www.reddit.com/api/v1/access_token
+```
+5. The `refresh_token` in what comes back goes in `auth.refreshToken`. Keep it somewhere safe, it's as good as a password for those scopes
+
+The scopes: `submit` is posts, comments and post requirements, `edit` is editing and deleting, `flair` is the flair list, `read` is the rules and everything snooper reads, `identity` is /api/v1/me.
 
 
 ## Reddit API (snooper.api)
@@ -302,7 +384,8 @@ await snooper.api.patch('/api/v1/me/prefs/', {
 - `'all'` and blank post/comment watchers walk ids now (see above), so they also pick up subs that opt out of r/all
 - a watcher stops on errors retrying can't fix (missing or private subreddit, bad credentials) instead of retrying them forever. "fell behind" is a `'warning'` now, not an error
 - `snooper.api.get(endpoint, data, cb)` → `await snooper.api.get(endpoint, data)`, which gives you the body. Use `snooper.api.request()` if you need the status code
-- anything that isn't a 2xx throws an `ApiError` instead of showing up as a status code in the callback, and so do 200s where reddit's `json.errors` says no (locked thread etc)
+- anything that isn't a 2xx throws an `ApiError` instead of showing up as a status code in the callback, and 200s where reddit's `json.errors` says no (locked thread etc) throw a `RedditError`
+- if you were posting with `snooper.api.post('/api/submit', ...)` or `'/api/comment'`, that still works, but `snooper.post` does it for you now
 - `get_token(cb)` → `await token()`, `del` → `delete`
 - GETs send `raw_json=1`, so text comes back with `&` and `<` instead of `&amp;` and `&lt;`
 - the examples and integ tests read credentials from env vars instead of secrets/reddit-credentials.js
@@ -319,5 +402,5 @@ await snooper.api.patch('/api/v1/me/prefs/', {
 ``` bash
 npm test            # builds, then unit tests against a fake reddit, so no credentials needed
 npm run typecheck
-npm run test:integ  # hits the real api, needs REDDIT_APP_ID and REDDIT_APP_SECRET (plus REDDIT_USERNAME and REDDIT_PASSWORD for the bot parts)
+npm run test:integ  # hits the real api, needs REDDIT_APP_ID and REDDIT_APP_SECRET (plus REDDIT_USERNAME/REDDIT_PASSWORD or REDDIT_REFRESH_TOKEN for the bot parts). it never posts anything
 ```

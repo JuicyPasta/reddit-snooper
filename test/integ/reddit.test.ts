@@ -1,5 +1,6 @@
 // hits the real reddit api, skipped unless these are set:
-// REDDIT_APP_ID, REDDIT_APP_SECRET (watcher + reads) and REDDIT_USERNAME, REDDIT_PASSWORD (as your bot)
+// REDDIT_APP_ID, REDDIT_APP_SECRET (watcher + reads), REDDIT_USERNAME, REDDIT_PASSWORD (as your bot)
+// and REDDIT_REFRESH_TOKEN (the checks before posting). nothing here makes a post
 // npm run test:integ
 
 import assert from "node:assert/strict"
@@ -9,6 +10,7 @@ import {Snooper, type Listing, type Post} from "../../src/index.ts"
 const env = process.env
 const app = env.REDDIT_APP_ID && env.REDDIT_APP_SECRET ? {appId: env.REDDIT_APP_ID, appSecret: env.REDDIT_APP_SECRET} : null
 const bot = app && env.REDDIT_USERNAME && env.REDDIT_PASSWORD ? {...app, username: env.REDDIT_USERNAME, password: env.REDDIT_PASSWORD} : null
+const refresh = env.REDDIT_APP_ID && env.REDDIT_REFRESH_TOKEN ? {appId: env.REDDIT_APP_ID, appSecret: env.REDDIT_APP_SECRET ?? "", refreshToken: env.REDDIT_REFRESH_TOKEN} : null
 const userAgent = "node:reddit-snooper-integ:v2.0.0 (by /u/juicypasta)"
 
 describe("real reddit, app only", {skip: !app && "no REDDIT_APP_ID / REDDIT_APP_SECRET"}, () => {
@@ -63,5 +65,18 @@ describe("real reddit, as the bot", {skip: !bot && "no REDDIT_USERNAME / REDDIT_
     it("PUT /api/v1/me/friends", async () => {
         const friend = await snooper.api.put<{name: string}>("/api/v1/me/friends/juicypasta", {name: "juicypasta"})
         assert.equal(friend.name, "juicypasta")
+    })
+})
+
+describe("real reddit, with a refresh token", {skip: !refresh && "no REDDIT_APP_ID / REDDIT_REFRESH_TOKEN"}, () => {
+    const snooper = new Snooper({auth: refresh!, userAgent})
+
+    it("reads r/test's post requirements, flair and rules without posting", async () => {
+        const requirements = await snooper.post.requirements("test")
+        assert.equal(typeof requirements.is_flair_required, "boolean")
+        assert.ok(Array.isArray(await snooper.post.flair("test")))
+        assert.ok(Array.isArray(await snooper.post.rules("test")))
+        const {problems} = await snooper.post.check("test", {title: "x".repeat(301)})
+        assert.equal(problems[0]?.code, "TITLE_TOO_LONG")
     })
 })

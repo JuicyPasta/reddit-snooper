@@ -1,5 +1,5 @@
 import {setTimeout as sleep} from "node:timers/promises"
-import {ApiError, AuthError, RateLimitError, SnooperError, type RedditErrorTuple} from "./errors.ts"
+import {ApiError, AuthError, RateLimitError, RedditError, SnooperError, type RedditErrorTuple} from "./errors.ts"
 import {backoffMs, httpRequest, Limiter, retryAfterMs, type HttpResponse, type Method, type Params, type Priority} from "./http.ts"
 import {isListing, type Comment, type Listing, type Post, type Thing} from "./types.ts"
 import {VERSION} from "./version.ts"
@@ -15,17 +15,33 @@ export interface AppAuth {
     appSecret: string
     username?: undefined
     password?: undefined
+    refreshToken?: undefined
 }
 
-/** a 'script' app logged in as your bot account: needed to post, vote, read /api/v1/me... */
-export interface ScriptAuth {
+/** a 'script' app logged in as your bot account with its password. breaks if the account has 2FA */
+export interface PasswordAuth {
     appId: string
     appSecret: string
     username: string
     password: string
+    refreshToken?: undefined
 }
 
-export type Auth = AppAuth | ScriptAuth
+/**
+ * a refresh token for your bot account (see the README for getting one). works with 2FA and doesn't
+ * need the password around. installed apps don't have a secret, pass appSecret: ""
+ */
+export interface RefreshTokenAuth {
+    appId: string
+    appSecret: string
+    refreshToken: string
+    username?: undefined
+    password?: undefined
+}
+
+/** logged in as an actual account, needed for snooper.post */
+export type UserAuth = PasswordAuth | RefreshTokenAuth
+export type Auth = AppAuth | UserAuth
 
 export interface Endpoints {
     token: string  // where tokens come from
@@ -33,9 +49,9 @@ export interface Endpoints {
     public: string // logged out .json pages
 }
 
-export interface SnooperOptions {
+export interface SnooperOptions<A extends Auth | undefined = Auth | undefined> {
     /** leave it out to go logged out (reddit blocks most of that now, see the README) */
-    auth?: Auth
+    auth?: A
     /** reddit wants something like "node:my-bot:v1.0.0 (by /u/your_username)" */
     userAgent?: string
     /** oauth requests a minute, reddit allows 100. default 90 */
@@ -57,8 +73,15 @@ export interface CallOptions {
 
 export interface RequestOptions extends CallOptions {
     query?: Params
+    /** POST body as a form (the default for POST) */
     form?: Params
+    /** body as json (PATCH/PUT/DELETE, or a POST that wants json) */
     json?: unknown
+    /**
+     * try again after a 5xx or a network error. default true. posting turns it off, since reddit
+     * might have made the post before it fell over and trying again could post it twice
+     */
+    retryServerErrors?: boolean
 }
 
 export interface ApiResponse<T> {
@@ -83,13 +106,48 @@ function positive(name: string, value: number | undefined, fallback: number): nu
 
 function checkAuth(auth: Auth | undefined): Auth | undefined {
     if (auth === undefined) return undefined
-    if (!auth.appId || !auth.appSecret) {
+    // installed apps don't get a secret, they only work with a refresh token
+    if (!auth.appId || typeof auth.appSecret !== "string" || (!auth.appSecret && !auth.refreshToken)) {
         throw new TypeError("auth needs an appId and an appSecret (from https://www.reddit.com/prefs/apps)")
     }
     if ((auth.username === undefined) !== (auth.password === undefined)) {
         throw new TypeError("auth needs both a username and a password, or neither")
     }
+    if (auth.username !== undefined && auth.refreshToken !== undefined) {
+        throw new TypeError("auth takes a username + password or a refreshToken, not both")
+    }
     return auth
+}
+
+const UNITS: Record<string, number> = {millisecond: 1, second: 1000, minute: 60_000, hour: 3_600_000}
+
+// "you are doing that too much. try again in 9 minutes." or the newer
+// "Looks like you've been doing that a lot. Take a break for 5 minutes before trying again."
+export function parseRateLimitWait(message: string): number | null {
+    const match = message.match(/(\d+(?:\.\d+)?|an?)\s+(millisecond|second|minute|hour)s?\b/i)
+    if (!match) return null
+    const amount = /^an?$/i.test(match[1]!) ? 1 : parseFloat(match[1]!)
+    return Math.round(amount * UNITS[match[2]!.toLowerCase()]!)
+}
+
+interface JsonReply {
+    ratelimit?: number
+    errors?: RedditErrorTuple[]
+}
+
+// how long reddit wants us to wait before this action works, if it said so
+function actionWait(reply: JsonReply | undefined): number | null {
+    if (!reply) return null
+    if (typeof reply.ratelimit === "number" && reply.ratelimit > 0) return Math.round(reply.ratelimit * 1000)
+    const error = reply.errors?.find(([code]) => code === "RATELIMIT")
+    if (!error) return null
+    return parseRateLimitWait(error[1] ?? "") ?? 60_000 // couldn't read it, a minute is a decent guess
+}
+
+function jsonReply(body: unknown): JsonReply | undefined {
+    if (typeof body !== "object" || body === null || !("json" in body)) return undefined
+    const reply = (body as {json: unknown}).json
+    return typeof reply === "object" && reply !== null ? reply as JsonReply : undefined
 }
 
 // turns a reddit response we didn't want into something readable
@@ -147,6 +205,11 @@ export class RedditApi {
         return this.#auth !== undefined
     }
 
+    /** logged in as an account (password or refresh token), so posting works */
+    get hasUser(): boolean {
+        return this.#auth?.username !== undefined || this.#auth?.refreshToken !== undefined
+    }
+
     /** bearer token for oauth.reddit.com. tokens are good for an hour, we grab a new one after 30 mins */
     async token(): Promise<string> {
         if (this.#token && Date.now() < this.#tokenExpires) return this.#token
@@ -160,10 +223,12 @@ export class RedditApi {
     }
 
     async #fetchToken(auth: Auth): Promise<string> {
-        // script apps can log in as the bot account, otherwise use app only oauth (read only stuff)
-        const form: Params = auth.username !== undefined
-            ? {grant_type: "password", username: auth.username, password: auth.password}
-            : {grant_type: "client_credentials"}
+        // a refresh token or a script app's password log in as the bot account, otherwise app only oauth (read only stuff)
+        const form: Params = auth.refreshToken !== undefined
+            ? {grant_type: "refresh_token", refresh_token: auth.refreshToken}
+            : auth.username !== undefined
+                ? {grant_type: "password", username: auth.username, password: auth.password}
+                : {grant_type: "client_credentials"}
 
         for (let attempt = 0; ; attempt++) {
             let res: HttpResponse
@@ -226,8 +291,9 @@ export class RedditApi {
         const limiter = authed ? this.#limiter : this.#publicLimiter
         // raw_json: dont html escape <, > and & in what comes back
         const query = method === "GET" ? {raw_json: 1, ...options.query} : options.query
-        const form = method === "POST" ? (options.form ?? {}) : undefined
-        const json = method === "PATCH" || method === "PUT" || method === "DELETE" ? (options.json ?? undefined) : undefined
+        const json = method === "GET" ? undefined : options.json
+        const form = method === "POST" && json === undefined ? (options.form ?? {}) : undefined
+        const retryServerErrors = options.retryServerErrors ?? true
 
         for (let attempt = 0; ; attempt++) {
             // token first (it doesn't count against the oauth limit), so the request goes out the moment its slot comes up
@@ -244,7 +310,7 @@ export class RedditApi {
             } catch (err) {
                 if (options.signal?.aborted) throw options.signal.reason
                 // back off the whole queue (reddit is struggling) then go again
-                if (attempt < RETRIES) {
+                if (retryServerErrors && attempt < RETRIES) {
                     limiter.backoff(backoffMs(attempt))
                     continue
                 }
@@ -260,6 +326,20 @@ export class RedditApi {
                 continue
             }
 
+            // reddit's "you are doing that too much" on an action, sometimes as a 429, sometimes as a 200
+            const reply = jsonReply(res.body)
+            const actionWaitMs = actionWait(reply)
+            if (actionWaitMs !== null) {
+                if (this.#retryRateLimitedActions) {
+                    // this one is per action (commenting etc) so only this request waits, and it doesn't use up a retry
+                    await sleep(actionWaitMs, undefined, {signal: options.signal})
+                    attempt--
+                    continue
+                }
+                const said = reply?.errors?.find(([code]) => code === "RATELIMIT")?.[1]
+                throw new RateLimitError(`you are doing this too much, try again in: ${Math.ceil(actionWaitMs / 1000)} seconds${said ? ` (reddit said: ${said})` : ""}`, {...details, retryAfterMs: actionWaitMs, errors: reply?.errors})
+            }
+
             // too many requests, wait however long reddit says and try again
             if (res.status === 429) {
                 const wait = retryAfterMs(res.headers, attempt)
@@ -268,7 +348,7 @@ export class RedditApi {
                 throw new RateLimitError(describe(method, path, res), {...details, retryAfterMs: wait})
             }
 
-            if (res.status >= 500 && attempt < RETRIES) {
+            if (res.status >= 500 && retryServerErrors && attempt < RETRIES) {
                 limiter.backoff(backoffMs(attempt))
                 continue
             }
@@ -278,20 +358,9 @@ export class RedditApi {
             }
 
             // well is it a success...
-            const reply = (res.body as {json?: {ratelimit?: number, errors?: RedditErrorTuple[]}} | null)?.json
-            if (reply?.ratelimit) {
-                const wait = reply.ratelimit * 1000
-                if (this.#retryRateLimitedActions) {
-                    // this one is per action (commenting etc) so only this request waits, and it doesn't use up a retry
-                    await sleep(wait, undefined, {signal: options.signal})
-                    attempt--
-                    continue
-                }
-                throw new RateLimitError(`you are doing this too much, try again in: ${reply.ratelimit} seconds`, {...details, retryAfterMs: wait, errors: reply.errors})
-            }
             if (Array.isArray(reply?.errors) && reply.errors.length > 0) {
-                const said = reply.errors.map(([code, message]) => `${code}: ${message}`).join(", ")
-                throw new ApiError(`reddit said ${said}`, {...details, errors: reply.errors})
+                const said = reply.errors.map(([code, message, field]) => `${code}: ${message}${field ? ` (${field})` : ""}`).join(", ")
+                throw new RedditError(`reddit said ${said}`, {...details, errors: reply.errors})
             }
 
             return {status: res.status, headers: res.headers, body: res.body as T}

@@ -38,11 +38,7 @@ for await (const comment of watcher) {
     console.log(comment.data.author + " posted " + comment.data.body)
 
     // not awaited so the watcher keeps going while a reply waits out reddit's rate limit
-    snooper.api.post("/api/comment", {
-        api_type: "json",
-        text:     match[0] + " = " + factorial(Number(match[1])),
-        thing_id: comment.data.name
-    }).then(
+    snooper.post.reply(comment, match[0] + " = " + factorial(Number(match[1]))).then(
         () => console.log("just replied to comment: " + comment.data.name),
         (err) => console.error(err instanceof RateLimitError ? "rate limited, skipping" : err)
     )

@@ -10,6 +10,7 @@ export interface HttpRequest {
     query?: Params
     form?: Params
     json?: unknown
+    multipart?: FormData // multipart/form-data, fetch sets the boundary
     timeoutMs?: number
     signal?: AbortSignal
 }
@@ -29,11 +30,13 @@ function entries(params: Params): [string, string][] {
 export async function httpRequest(req: HttpRequest): Promise<HttpResponse> {
     const url = new URL(req.url)
     const headers = {...req.headers}
-    let body: string | undefined
+    let body: string | FormData | undefined
 
     for (const [key, value] of entries(req.query ?? {})) url.searchParams.set(key, value)
 
-    if (req.form) {
+    if (req.multipart) {
+        body = req.multipart
+    } else if (req.form) {
         body = new URLSearchParams(entries(req.form)).toString()
         headers["Content-Type"] = "application/x-www-form-urlencoded"
     } else if (req.json !== undefined) {
