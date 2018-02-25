@@ -315,6 +315,25 @@ export class Poster {
         await this.#api.request("POST", "api/del", {form: {id: name}, signal: options.signal, priority: options.priority})
     }
 
+    /**
+     * a private message to a user, or to a subreddit's moderators when `to` is "r/subreddit" (modmail).
+     * reddit doesn't send the message back, so this resolves once it's sent
+     */
+    async message(to: string, subject: string, text: string, options: CallOptions = {}): Promise<void> {
+        this.#needsUser()
+        const raw = to.trim()
+        const recipient = /^\/?r\//i.test(raw) ? "/r/" + subredditName(raw) : raw.replace(/^\/?u(ser)?\//i, "")
+        if (!/^(\/r\/)?[A-Za-z0-9_-]{2,21}$/.test(recipient)) throw new TypeError(`${JSON.stringify(to)} isn't a username or r/subreddit`)
+        const length = [...subject.trim()].length
+        if (length === 0) throw new ValidationError([{field: "title", code: "TITLE_REQUIRED", message: "a message needs a subject"}])
+        if (length > 100) throw new ValidationError([{field: "title", code: "TITLE_TOO_LONG", message: `the subject is ${length} characters, the max is 100`}])
+        this.#textCheck(text)
+        await this.#api.request("POST", "api/compose", {
+            form: {api_type: "json", to: recipient, subject: subject.trim(), text},
+            signal: options.signal, priority: options.priority, retryServerErrors: false
+        })
+    }
+
     /** a sub's post requirements: title length, required flair, banned words, allowed domains... */
     async requirements(subreddit: string, options: CallOptions = {}): Promise<PostRequirements> {
         this.#needsUser()

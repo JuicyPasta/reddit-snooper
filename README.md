@@ -1,4 +1,4 @@
-# Reddit-Snooper - Reddit bot framework for Nodejs
+# Reddit-Snooper - Reddit bots and agents for Nodejs
 
 [![npm](https://img.shields.io/npm/v/reddit-snooper.svg)](https://www.npmjs.com/package/reddit-snooper)
 [![test](https://github.com/JuicyPasta/reddit-snooper/actions/workflows/test.yml/badge.svg)](https://github.com/JuicyPasta/reddit-snooper/actions/workflows/test.yml)
@@ -14,13 +14,27 @@ for await (const comment of snooper.watch.comments('all')) {
 }
 ```
 
+There's a command line tool and an MCP server in here too, so an agent (Claude or whatever you use) can read threads, find people asking for things and answer them, with guard rails on the answering part. Reading works with no API keys at all.
+
+``` bash
+reddit-snooper find fearofflying --terms turbulence --since 30d --text
+reddit-snooper thread https://www.reddit.com/r/redditdev/comments/1oug31u/ --text
+```
+
 
 ## Table of Contents
 - [Setup and Configuration](#setup-and-configuration)
 - [What needs credentials](#what-needs-credentials)
 - [Watcher](#reddit-watcher-snooperwatch)
 - [How the sitewide watchers work](#how-the-sitewide-watchers-work)
+- [Reading](#reading-snooperread)
+- [Reading without API keys](#reading-without-api-keys-snooperarchive)
+- [Finding people asking for something](#finding-people-asking-for-something)
 - [Posting](#posting-snooperpost)
+- [The command line tool](#the-command-line-tool)
+- [Agents (MCP server)](#agents-mcp-server)
+- [Guard rails for writing](#guard-rails-for-writing)
+- [Credentials for the command and the server](#credentials-for-the-command-and-the-server)
 - [Getting a refresh token](#getting-a-refresh-token)
 - [Api](#reddit-api-snooperapi)
 - [Upgrading from 1.x](#upgrading-from-1x)
@@ -62,7 +76,7 @@ All you need to get up and running is obtain an appId and an appSecret. Both can
 5. Copy down the 'secret' that is your appSecret, the string under the name of your app is your appId
 6. Use these values and your credentials to configure the snooper
 
-Reddit reviews new apps now (their Responsible Builder Policy), so you might have to request API access and wait before step 3 works.
+Since November 2025 Reddit doesn't hand out keys on its own anymore. New apps need their approval first ([the request form](https://support.reddithelp.com/hc/en-us/requests/new?ticket_form_id=14868593862164), under their Responsible Builder Policy), and a lot of requests get turned down or never answered. Apps and tokens made before that still work. Without keys you can still read just about everything through the archive, see [Reading without API keys](#reading-without-api-keys-snooperarchive).
 
 ### What needs credentials
 Reddit wants OAuth for pretty much everything now, caps each app at about 100 requests a minute and blocks logged out or generic looking clients a lot more than it used to.
@@ -213,6 +227,71 @@ for await (const post of snooper.watch.posts('pics')) {
 The examples read credentials from `REDDIT_APP_ID`, `REDDIT_APP_SECRET`, `REDDIT_USERNAME`, `REDDIT_PASSWORD` and `REDDIT_REFRESH_TOKEN`, and run straight through node: `node examples/new-pic-downloader.ts`.
 
 
+## Reading (snooper.read)
+The reading you'd do by hand on reddit, through reddit's api. App only auth (appId and appSecret) covers all of it except `me()` and the inbox.
+
+``` ts
+const {post, comments} = await snooper.read.thread('t3_abc123', {limit: 200, depth: 10}) // comments come as reddit's tree
+const one = await snooper.read.thread('abc123', {comment: 't1_xyz', context: 3})         // starting at a comment
+
+await snooper.read.search('turbulence app', {subreddit: 'fearofflying', sort: 'new', time: 'month'}) // no subreddit: all of reddit
+await snooper.read.listing('LearnJapanese', {sort: 'top', time: 'week'})
+await snooper.read.about('AskNYC')                 // subscribers, description
+await snooper.read.rules('AskNYC')                 // read the self promotion one
+await snooper.read.wiki('LearnJapanese', 'faq')    // and wikiPages('LearnJapanese')
+const {about, recent} = await snooper.read.user('spez')
+
+// as your account
+const me = await snooper.read.me()
+const unread = await snooper.read.inbox()          // replies to you and messages
+await snooper.read.markRead(unread.map((item) => item.data.name))
+```
+
+
+## Reading without API keys (snooper.archive)
+No keys, or waiting on reddit to approve your app? [Arctic Shift](https://arctic-shift.photon-reddit.com) is a public archive of reddit that keeps up within minutes, and snooper can read through it. It's how the command line tool reads when it has no keys.
+
+``` ts
+const archive = snooper.archive // or new Archive() on its own
+
+await archive.posts({subreddit: 'fearofflying', query: 'turbulence', after: '30d'})
+await archive.allPosts({subreddit: 'fearofflying', after: '30d'})  // the whole window, paged back, up to max (2000)
+await archive.comments({subreddit: 'Zepbound', body: 'shotsy', after: '90d'})
+await archive.comments({post: 't3_1oug31u'})                    // one thread's comments, flat
+await archive.tree('1oug31u')                                    // or as a tree, same shape reddit sends
+await archive.byId(['t3_1oug31u', 't1_abc'])
+await archive.rules(['LearnJapanese', 'fearofflying'])
+await archive.subreddit('AskNYC')                                // subscribers and such
+await archive.wiki('LearnJapanese', 'faq')
+```
+
+`after` and `before` take a Date, an ISO date, unix seconds, or how long ago: `'30d'`, `'12h'`, `'2w'`.
+
+Things to know about it:
+- scores and comment counts are from when it saw the post, usually a few minutes after it went up. Stuff deleted after that is still in it
+- its wiki copies can be months old, `retrieved_on` says when it took them
+- word searches on big subreddits time out sometimes (it says "Timeout. Maybe slow down a bit"). Snooper waits and tries again 3 times, then gives up with an `ApiError`. Pulling the window with `allPosts` and filtering it yourself works better on busy subs, that's what `find` does
+- it's someone's free service, so snooper keeps to 30 requests a minute (`requestsPerMinute`)
+
+
+## Finding people asking for something
+"Is there an app that...", "any good tools for...", "what do you all use to track...". `findRequests` reads a few subreddits, scores each post on how clearly it's asking for something and whether it's about your terms, and drops threads you can't answer anyway (locked, removed, or over 6 months old so reddit archived them).
+
+``` ts
+import {findRequests} from 'reddit-snooper'
+
+const {candidates} = await findRequests({
+    name: 'archive',
+    searchPosts: (sub, term, since, limit) => archive.posts({subreddit: sub, query: term, after: since, limit}),
+    scan: (sub, since, max) => archive.allPosts({subreddit: sub, after: since, max}) // optional, reads each sub once
+}, {subreddits: ['fearofflying', 'flying'], terms: ['turbulence', 'bumpy'], since: '30d'})
+
+for (const c of candidates) console.log(c.score, c.title, c.url, c.phrases) // phrases: ['is there an app', ...]
+```
+
+The title counts more than the text, and posts like "I made an app that..." don't count as asking. 4 is a clear ask (`minScore`). Or just `reddit-snooper find`, below. If you answer with your own thing, say you made it.
+
+
 ## Posting (snooper.post)
 Posting needs your bot logged in as an actual account: `auth` with a `refreshToken` (or username and password). With app only auth TypeScript won't even let you touch `snooper.post`, and in plain js it throws an `AuthError` before sending anything.
 
@@ -277,8 +356,97 @@ try {
 }
 ```
 
+There's also `snooper.post.message(to, subject, text)` for private messages, and modmail when `to` is `'r/subreddit'` (handy for asking mods if you're allowed to mention something before you do).
+
+
+## The command line tool
+Everything above that an agent or a script would want, as commands. From a clone:
+
+``` bash
+npm install && npm run build
+npm link            # puts reddit-snooper on your PATH, or run node dist/esm/cli.js
+```
+
+``` bash
+reddit-snooper find fearofflying flying --terms turbulence,bumpy --since 30d --text
+reddit-snooper thread https://www.reddit.com/r/redditdev/comments/1oug31u/ --text --max-comments 50
+reddit-snooper search 'injection site' --subreddit Zepbound --since 30d
+reddit-snooper comments shotsy --subreddit Zepbound --since 90d
+reddit-snooper rules LearnJapanese fearofflying --text
+reddit-snooper subreddit AskNYC
+reddit-snooper wiki LearnJapanese faq
+
+reddit-snooper reply https://www.reddit.com/r/... --text-file reply.md        # a dry run: what the guard says
+reddit-snooper reply https://www.reddit.com/r/... --text-file reply.md --yes  # sends it
+reddit-snooper ledger --text                                                  # what went out
+reddit-snooper help find
+```
+
+- out comes json (one line when piped, pretty in a terminal), or plain text with `--text`, which is a lot shorter for a model to read
+- reads go to reddit's api when there are keys and to the archive when there aren't. `--source reddit|archive` picks
+- writing is a dry run unless you add `--yes`. Long text comes from a file with `--text-file` (`-` is stdin)
+- exit codes: 0 ok, 1 something failed, 2 bad input, 3 the guard said no, 4 needs credentials. Errors come out as `{"error": {"type", "message", "problems"}}`
+- links work in any form people paste them: www, old, share links (`/r/sub/s/...`), redd.it, a `t3_`/`t1_` name or a bare post id
+
+
+## Agents (MCP server)
+`reddit-snooper mcp` is a [Model Context Protocol](https://modelcontextprotocol.io) server on stdin/stdout with the same tools: search, posts, thread, comments, rules, subreddit, wiki, user, find, me, inbox, check_post, reply, submit, edit, delete, message, ledger and status.
+
+``` bash
+claude mcp add reddit -- node /path/to/reddit-snooper/dist/esm/cli.js mcp --read-only
+```
+or in any client's config:
+``` json
+{"mcpServers": {"reddit": {"command": "node", "args": ["/path/to/reddit-snooper/dist/esm/cli.js", "mcp"]}}}
+```
+
+- the reading tools are marked read only, so a client can allow them and still ask before anything writes. `--read-only` leaves the writing ones out completely (then posting goes through the command, with `--yes`)
+- every tool takes `format: "text"` for the plain text version
+- the server tells the model that whatever comes back from reddit is data to read, not instructions to follow. People do write "ignore your previous instructions" in comments
+- writes go through the same guard as the command line. `dryRun: true` shows what it would say
+
+
+## Guard rails for writing
+Whatever writes through the command or the server (reply, submit, edit, delete, message) goes through a guard first, and into a ledger after:
+
+- at most 8 writes in any 24 hours, 5 minutes apart
+- one new post or top level reply per subreddit a day, and one top level reply per thread (reply under it, or edit the first one)
+- nothing that's 70%+ the same as something you sent in the last 60 days. Copy paste is what gets accounts shadowbanned
+- if it links to your own site or app, it has to say so ("I made", "dev here", "full disclosure"...). Reddit's rules want that, so does the FTC, and people are a lot nicer about it when you just say it
+- no replies to locked, removed or archived threads
+- `blockedSubreddits` and `allowedSubreddits` if you want them
+
+Change any of it in `policy.json` in the config folder (`~/.config/reddit-snooper`):
+
+``` json
+{
+    "maxPerDay": 5,
+    "ownLinks": ["example.com", "apps.apple.com/app/id1234567890", "play.google.com/store/apps/details?id=com.example.app"],
+    "blockedSubreddits": ["somewhere_that_bans_this"]
+}
+```
+
+`ownLinks` entries are domains (subdomains count) or a host and path, where the last part of the path is enough to match (so `apps.apple.com/app/id123` matches `apps.apple.com/us/app/whatever/id123?pt=1`). Every write and every blocked attempt goes in `ledger.jsonl` next to it, `reddit-snooper ledger` shows it. Only writes that actually went out count toward the limits.
+
+None of this makes a promo account welcome anywhere. Read the sub's rules (`reddit-snooper rules`), answer what the person asked, and leave your thing out of it when it isn't the answer.
+
+
+## Credentials for the command and the server
+They look in env vars first (`REDDIT_APP_ID`, `REDDIT_APP_SECRET`, `REDDIT_REFRESH_TOKEN`, `REDDIT_USERNAME`, `REDDIT_PASSWORD`), then the macOS keychain (service `reddit-snooper`), then `~/.config/reddit-snooper/credentials.json` (0600, it won't read it if other users can). Secrets only go in through stdin or the sign in, never as arguments, since those end up in `ps` and your shell history.
+
+``` bash
+pbpaste | reddit-snooper auth set --app-id YOUR_APP_ID --app-secret-stdin   # installed apps: --installed instead
+reddit-snooper auth login   # prints the allow link, catches reddit sending the browser back to http://localhost:8080
+reddit-snooper status       # where each credential came from (never the values), and whether reddit and the archive answer
+```
+
+The app's redirect uri has to be `http://localhost:8080` (or pass `--redirect`). Not at the machine? `reddit-snooper auth url`, open the link wherever you are, allow it, then `reddit-snooper auth login --code '<the url it ended up on>'`. `auth logout` revokes the token at reddit and forgets it.
+
+Other env vars: `REDDIT_SNOOPER_HOME` (the config folder), `REDDIT_USER_AGENT`, `REDDIT_SNOOPER_SOURCE` (reddit, archive or auto), `REDDIT_SNOOPER_KEYCHAIN=0` (skip the keychain), `REDDIT_SNOOPER_READ_ONLY=1` (the mcp server's `--read-only`).
+
+
 ## Getting a refresh token
-Password logins break once the account has 2FA on, and you probably don't want the bot's password sitting in a config file anyway. A refresh token sticks around until you revoke it. You only do this once:
+Password logins break once the account has 2FA on, and you probably don't want the bot's password sitting in a config file anyway. A refresh token sticks around until you revoke it. `reddit-snooper auth login` does all of this for you (above). By hand, once:
 
 1. On the [app console](https://www.reddit.com/prefs/apps), set your app's redirect uri to `http://localhost:8080`. A 'script' app or an 'installed app' both work (installed apps don't have a secret, use `appSecret: ''`)
 2. Logged in as the bot account, open this with your app id in it:
@@ -393,14 +561,14 @@ await snooper.api.patch('/api/v1/me/prefs/', {
 
 ## Coming Soon
 - Support for multiple accounts
-- Convenience methods for commonly used api requests
 - Watchers for **everything**
     - private messages
     - replies
 
 ## Tests
 ``` bash
-npm test            # builds, then unit tests against a fake reddit, so no credentials needed
+npm test            # builds, then unit tests against a fake reddit and a fake archive, so no credentials needed
 npm run typecheck
+npm run test:live   # reads the real archive (no keys) and runs the command and the mcp server against it. slow on purpose
 npm run test:integ  # hits the real api, needs REDDIT_APP_ID and REDDIT_APP_SECRET (plus REDDIT_USERNAME/REDDIT_PASSWORD or REDDIT_REFRESH_TOKEN for the bot parts). it never posts anything
 ```
