@@ -1,5 +1,7 @@
 import {chmod, mkdir, readFile, rm, writeFile} from "node:fs/promises"
 import {join} from "node:path"
+import {createInterface} from "node:readline/promises"
+import {Writable} from "node:stream"
 import {DEFAULT_USER_AGENT} from "./api.ts"
 import {FileStore, KeychainStore, type CredentialStore, type Credentials} from "./credentials.ts"
 import {AuthError, ValidationError} from "./errors.ts"
@@ -18,9 +20,31 @@ export interface CliIO {
     stderr: {write(text: string): unknown}
     stdin: NodeJS.ReadableStream & {isTTY?: boolean}
     env: NodeJS.ProcessEnv
+    /** asks a person something (auth login). defaults to the terminal when stdin is one, otherwise nobody is asked */
+    prompt?: Prompt
 }
 
+export type Prompt = (question: string, options?: {secret?: boolean, signal?: AbortSignal}) => Promise<string>
+
 const DEFAULT_REDIRECT = "http://localhost:8080"
+const APPS_PAGE = "https://www.reddit.com/prefs/apps"
+const API_REQUEST_FORM = "https://support.reddithelp.com/hc/en-us/requests/new?ticket_form_id=14868593862164"
+
+// questions on the terminal. a secret answer is read with an output that drops readline's echo
+// (the terminal's own echo is off while readline has it in raw mode)
+function terminalPrompt(io: CliIO): Prompt {
+    return async (question, options = {}) => {
+        const output = options.secret ? new Writable({write: (_chunk, _encoding, done) => done()}) : process.stderr
+        const rl = createInterface({input: io.stdin, output, terminal: true})
+        if (options.secret) process.stderr.write(question)
+        try {
+            return (await rl.question(options.secret ? "" : question, {signal: options.signal})).trim()
+        } finally {
+            rl.close()
+            if (options.secret) process.stderr.write("\n")
+        }
+    }
+}
 
 function kebab(name: string): string {
     return name.replace(/[A-Z]/g, (c) => "-" + c.toLowerCase())
@@ -180,7 +204,9 @@ const AUTH_HELP = [
     "      also --refresh-token-stdin, --username NAME --password-stdin for a script app without 2FA",
     "  auth login [--redirect http://localhost:8080] [--code URL] [--timeout 600]",
     "      prints reddit's allow page, catches the redirect on the redirect uri's port, saves the refresh token.",
-    "      on another device? open the link there, then run it again with --code 'the url it ended up on'",
+    "      in a terminal it first asks for the app's id and secret if it doesn't have them yet, and while it",
+    "      waits you can paste the address the browser ended up on (allowed it on your phone? that works too).",
+    "      not in a terminal: open the link anywhere, then run it again with --code 'the url it ended up on'",
     "  auth url [--redirect URI]     just the allow link (then auth login --code ...)",
     "  auth status                   same as reddit-snooper status",
     "  auth logout [--keep-app]      revokes the refresh token and forgets it (and the app unless --keep-app)",
@@ -222,6 +248,37 @@ async function loadPending(ctx: ToolContext): Promise<PendingLogin | null> {
     }
 }
 
+// whichever comes first: reddit sending this machine's browser back, or someone pasting the address it ended up on
+// (allowed on a phone, the redirect to localhost goes nowhere there, but the address bar has the code)
+async function browserOrPaste(options: {redirectUri: string, state: string, timeoutMs: number, host?: string, ask: Prompt, io: CliIO}): Promise<string> {
+    const stop = new AbortController()
+    let browser: Promise<string>
+    try {
+        browser = waitForRedirect({redirectUri: options.redirectUri, state: options.state, timeoutMs: options.timeoutMs, host: options.host, signal: stop.signal})
+    } catch {
+        browser = new Promise(() => {}) // not an http redirect uri, pasting is the only way back
+    }
+    const paste = (async () => {
+        for (;;) {
+            const text = await options.ask(`waiting for the browser to come back to ${options.redirectUri}\non another device? paste the address it ended up on: `, {signal: stop.signal})
+            if (!text) continue
+            try {
+                return codeFromRedirect(text, options.state)
+            } catch (err) {
+                if (/[?&#]error=/.test(text)) throw err
+                options.io.stderr.write(`that didn't work (${(err as Error).message}), paste the address the link above ends up on\n`)
+            }
+        }
+    })()
+    try {
+        return await Promise.race([browser, paste])
+    } finally {
+        stop.abort(new Error("signed in another way"))
+        browser.catch(() => {})
+        paste.catch(() => {})
+    }
+}
+
 async function auth(ctx: ToolContext, argv: string[], io: CliIO): Promise<unknown> {
     const [sub, ...rest] = argv
     const valueFlags = new Set(["app-id", "store", "redirect", "code", "timeout", "host", "scopes", "username", "home"])
@@ -256,13 +313,24 @@ async function auth(ctx: ToolContext, argv: string[], io: CliIO): Promise<unknow
 
         case "url":
         case "login": {
+            // in a terminal, login asks for whatever it's missing and takes a pasted address too
+            const ask = sub === "login" && !flag("code") ? io.prompt ?? (io.stdin.isTTY ? terminalPrompt(io) : undefined) : undefined
             const {credentials} = await ctx.credentials()
-            const appId = flag("app-id") ?? credentials.appId
-            if (!appId) throw new UsageError("no app id yet: reddit-snooper auth set --app-id ID (from https://www.reddit.com/prefs/apps) first, or pass --app-id")
             const store = writeStore(ctx, flag("store"))
+            let appId = flag("app-id") ?? credentials.appId
+            let appSecret = credentials.appId === appId ? credentials.appSecret ?? "" : ""
+            let redirectUri = flag("redirect") ?? DEFAULT_REDIRECT
+            if (!appId && ask) {
+                io.stderr.write(`posting needs a reddit app. open ${APPS_PAGE} signed in as the account that should post.\nno app there? reddit approves new ones since november 2025: ${API_REQUEST_FORM}\n\n`)
+                appId = await ask("app id (the string under the app's name): ")
+                if (!appId) throw new UsageError("no app id, nothing saved")
+                appSecret = await ask("secret (leave it blank for an installed app): ", {secret: true})
+                if (!flag("redirect")) redirectUri = await ask(`redirect uri, exactly as the app has it [${DEFAULT_REDIRECT}]: `) || DEFAULT_REDIRECT
+                await store.save({appId, appSecret})
+                ctx.reset()
+            }
+            if (!appId) throw new UsageError(`no app id yet: reddit-snooper auth set --app-id ID (from ${APPS_PAGE}) first, or pass --app-id, or run auth login in a terminal`)
             if (flag("app-id") && flag("app-id") !== credentials.appId) await store.save({appId})
-            const appSecret = credentials.appId === appId ? credentials.appSecret ?? "" : ""
-            const redirectUri = flag("redirect") ?? DEFAULT_REDIRECT
             const scopes = flag("scopes")?.split(",").map((s) => s.trim()).filter(Boolean) ?? DEFAULT_SCOPES
 
             let code: string
@@ -275,8 +343,14 @@ async function auth(ctx: ToolContext, argv: string[], io: CliIO): Promise<unknow
                 await savePending(ctx, pending)
                 const url = authorizeUrl({appId, redirectUri, scopes, state, authorizeUrl: ctx.env.REDDIT_SNOOPER_AUTHORIZE_URL || undefined})
                 if (sub === "url") return {url, redirectUri, next: "open the url signed in as the account, press Allow, then: reddit-snooper auth login --code '<the url it lands on>'"}
-                io.stderr.write(`open this signed in as the reddit account the agents should use, and press Allow:\n\n  ${url}\n\nwaiting for reddit to send the browser back to ${redirectUri} ... (on another device? run auth login --code '<the url it lands on>' instead)\n`)
-                code = await waitForRedirect({redirectUri, state, timeoutMs: Number(flag("timeout") ?? 600) * 1000, host: flag("host")})
+                const timeoutMs = Number(flag("timeout") ?? 600) * 1000
+                if (ask) {
+                    io.stderr.write(`\nopen this signed in as the reddit account that should post, and press Allow:\n\n  ${url}\n\n`)
+                    code = await browserOrPaste({redirectUri, state, timeoutMs, host: flag("host"), ask, io})
+                } else {
+                    io.stderr.write(`open this signed in as the reddit account the agents should use, and press Allow:\n\n  ${url}\n\nwaiting for reddit to send the browser back to ${redirectUri} ... (on another device? run auth login --code '<the url it lands on>' instead)\n`)
+                    code = await waitForRedirect({redirectUri, state, timeoutMs, host: flag("host")})
+                }
             }
 
             const token = await exchangeCode({appId, appSecret, code, redirectUri: flag("redirect") ?? pending?.redirectUri ?? redirectUri, userAgent: ctx.userAgent, tokenUrl})

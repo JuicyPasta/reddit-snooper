@@ -435,12 +435,11 @@ None of this makes a promo account welcome anywhere. Read the sub's rules (`redd
 They look in env vars first (`REDDIT_APP_ID`, `REDDIT_APP_SECRET`, `REDDIT_REFRESH_TOKEN`, `REDDIT_USERNAME`, `REDDIT_PASSWORD`), then the macOS keychain (service `reddit-snooper`), then `~/.config/reddit-snooper/credentials.json` (0600, it won't read it if other users can). Secrets only go in through stdin or the sign in, never as arguments, since those end up in `ps` and your shell history.
 
 ``` bash
-pbpaste | reddit-snooper auth set --app-id YOUR_APP_ID --app-secret-stdin   # installed apps: --installed instead
-reddit-snooper auth login   # prints the allow link, catches reddit sending the browser back to http://localhost:8080
+reddit-snooper auth login   # asks for the app's id and secret, prints the allow link, waits for you to allow it
 reddit-snooper status       # where each credential came from (never the values), and whether reddit and the archive answer
 ```
 
-The app's redirect uri has to be `http://localhost:8080` (or pass `--redirect`). Not at the machine? `reddit-snooper auth url`, open the link wherever you are, allow it, then `reddit-snooper auth login --code '<the url it ended up on>'`. `auth logout` revokes the token at reddit and forgets it.
+In a terminal `auth login` is the whole thing: it asks for the app's id, its secret (not echoed) and its redirect uri (`http://localhost:8080` unless the app says otherwise), prints the allow link, and finishes when the browser comes back or when you paste the address it ended up on. So allowing it on your phone works too, the page just won't load there. From a script, save the app first (`pbpaste | reddit-snooper auth set --app-id YOUR_APP_ID --app-secret-stdin`, or `--installed` for an installed app), then `auth url`, open the link wherever, and `auth login --code '<the url it ended up on>'`. `auth logout` revokes the token at reddit and forgets it.
 
 Other env vars: `REDDIT_SNOOPER_HOME` (the config folder), `REDDIT_USER_AGENT`, `REDDIT_SNOOPER_SOURCE` (reddit, archive or auto), `REDDIT_SNOOPER_KEYCHAIN=0` (skip the keychain), `REDDIT_SNOOPER_READ_ONLY=1` (the mcp server's `--read-only`).
 

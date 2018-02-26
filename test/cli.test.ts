@@ -4,7 +4,7 @@ import {readFile, stat, writeFile} from "node:fs/promises"
 import {join} from "node:path"
 import {Readable} from "node:stream"
 import {afterEach, describe, it} from "node:test"
-import {runCli, VERSION} from "../src/index.ts"
+import {runCli, VERSION, type Prompt} from "../src/index.ts"
 import {fakeWorld, form, type World} from "./support/world.ts"
 
 let world: World | null = null
@@ -21,14 +21,15 @@ interface Ran {
     json: Record<string, any>
 }
 
-async function cli(w: World, argv: string[], stdin = ""): Promise<Ran> {
+async function cli(w: World, argv: string[], stdin = "", prompt?: Prompt): Promise<Ran> {
     let out = ""
     let err = ""
     const code = await runCli(argv, {
         stdout: {write: (text: string) => out += text},
         stderr: {write: (text: string) => err += text},
         stdin:  Readable.from(stdin ? [Buffer.from(stdin)] : []),
-        env:    w.env
+        env:    w.env,
+        prompt
     })
     let json: Record<string, any> = {}
     try {
@@ -224,6 +225,47 @@ describe("cli, auth", () => {
         assert.equal(logout.json["revoked"], true)
         assert.equal(form(world.reddit.www.requests.at(-1)!)["token"], "rt-from-code")
         await assert.rejects(readFile(file), {code: "ENOENT"})
+    })
+
+    it("asks for the app in a terminal, then takes the address pasted from a phone", async () => {
+        world = await fakeWorld()
+        const asked: string[] = []
+        const answers = ["my_app", "sekrit_value", "http://localhost:0"]
+        const prompt: Prompt = async (question, options = {}) => {
+            asked.push(question + (options.secret ? " (hidden)" : ""))
+            if (answers.length) return answers.shift()!
+            // waiting now: first an address from some older login, then the right one
+            const {state} = JSON.parse(await readFile(join(world!.home, "login.json"), "utf8"))
+            return asked.length === 4 ? "http://localhost:0/?state=old_login&code=staleCode1234" : `http://localhost:0/?state=${state}&code=theCode12345#_`
+        }
+        const login = await cli(world, ["auth", "login", "--store", "file"], "", prompt)
+        assert.equal(login.code, 0, login.out + login.err)
+        assert.equal(login.json["account"], "jetcalm_dev")
+        assert.equal(asked.length, 5)
+        assert.match(asked[1]!, /secret.*\(hidden\)$/)
+        assert.match(login.err, /reddit\.com\/prefs\/apps/)
+        assert.match(login.err, /that didn't work \(the state in that url doesn't match/)
+        assert.ok(!login.err.includes("sekrit") && !login.out.includes("sekrit"))
+
+        const exchange = world.reddit.www.requests.find((req) => form(req)["grant_type"] === "authorization_code")!
+        assert.deepEqual(form(exchange), {grant_type: "authorization_code", code: "theCode12345", redirect_uri: "http://localhost:0"})
+        assert.equal(exchange.headers.authorization, "Basic " + Buffer.from("my_app:sekrit_value").toString("base64"))
+        assert.deepEqual(JSON.parse(await readFile(join(world.home, "credentials.json"), "utf8")), {appId: "my_app", appSecret: "sekrit_value", refreshToken: "rt-from-code"})
+    })
+
+    it("stops when the account says no on the allow page", async () => {
+        world = await fakeWorld()
+        await cli(world, ["auth", "set", "--app-id", "my_app", "--installed", "--store", "file"])
+        const login = await cli(world, ["auth", "login", "--store", "file", "--redirect", "http://localhost:0"], "", async () => "http://localhost:0/?state=x&error=access_denied")
+        assert.equal(login.code, 4)
+        assert.match(login.json["error"].message, /didn't allow it/)
+    })
+
+    it("says how to set an app up when nobody can be asked", async () => {
+        world = await fakeWorld()
+        const login = await cli(world, ["auth", "login", "--store", "file"])
+        assert.equal(login.code, 2)
+        assert.match(login.json["error"].message, /auth set --app-id/)
     })
 
     it("takes one secret from stdin at a time", async () => {

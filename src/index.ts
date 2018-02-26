@@ -27,7 +27,7 @@ export type {Schema, SourceChoice, SourceName, ToolContextOptions, ToolDef} from
 export {PROTOCOL_VERSIONS, runMcpServer} from "./mcp.ts"
 export type {McpServerOptions} from "./mcp.ts"
 export {runCli} from "./run-cli.ts"
-export type {CliIO} from "./run-cli.ts"
+export type {CliIO, Prompt} from "./run-cli.ts"
 export type {Method, Params, Priority} from "./http.ts"
 export {formatId, parseId} from "./ids.ts"
 export type {Comment, CommentData, Fullname, Listing, Post, PostData, Thing} from "./types.ts"
