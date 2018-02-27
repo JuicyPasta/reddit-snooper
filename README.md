@@ -289,7 +289,7 @@ const {candidates} = await findRequests({
 for (const c of candidates) console.log(c.score, c.title, c.url, c.phrases) // phrases: ['is there an app', ...]
 ```
 
-The title counts more than the text, and posts like "I made an app that..." don't count as asking. 4 is a clear ask (`minScore`). Or just `reddit-snooper find`, below. If you answer with your own thing, say you made it.
+The title counts more than the text, and posts like "I made an app that..." or "I'd recommend the app" don't count as asking. 4 is a clear ask (`minScore`). A busy sub can have more posts in the window than `maxScan` (2000): then its entry in `searched` has `capped: true` and `oldest`, how far back it actually got, so raise `maxScan` or shorten `since`. Or just `reddit-snooper find`, below. If you answer with your own thing, say you made it.
 
 
 ## Posting (snooper.post)

@@ -14,7 +14,11 @@ describe("requestIntent", () => {
         ["Best free UV app?", "", ["uv"]],
         ["Recommendations for a reading app with furigana", "", ["furigana"]],
         ["Where can I study late at night in Manhattan?", "Any coffee shops open late? Need somewhere after 10pm", ["open late", "late at night"]],
-        ["Alternative to Shotsy?", "Looking for something without a subscription", ["shotsy"]]
+        ["Alternative to Shotsy?", "Looking for something without a subscription", ["shotsy"]],
+        // worded like three real asks the first version missed (2026-12-06): a long run of adjectives, a slash, "anyone can suggest"
+        ["Shot and weight tracking APPs.", "New to this. Are there any good free or cheaply priced apps you recommend? Not paying for a subscription.", ["app", "apps"]],
+        ["Best free/cheap apps for meds and food logging?", "Quit my last program and want to keep logging.", ["app", "apps"]],
+        ["Apps and tips for a beginner", "Started yesterday, wondering if anyone can suggest apps (free ones) that help.", ["app", "apps"]]
     ]
 
     for (const [title, text, terms] of asks) {
@@ -29,7 +33,10 @@ describe("requestIntent", () => {
         ["Turbulence on my flight today was awful", "Never flying again lol", ["turbulence"]],
         ["I made an app that forecasts turbulence", "Here it is", ["turbulence"]],
         ["Week 6 on Zepbound, down 12 lbs", "Feeling great", ["zepbound"]],
-        ["Is there an app for this?", "about cooking", ["turbulence"]] // a request, but not about the terms
+        ["Is there an app for this?", "about cooking", ["turbulence"]], // a request, but not about the terms
+        ["Any updates on the app?", "No release in months", ["app"]],
+        ["Is there a way to sync my app data?", "Lost a week of logs", ["app"]],
+        ["I'd recommend the app to anyone", "Been using it for a year", ["app"]]
     ]
 
     for (const [title, text, terms] of notAsks) {
@@ -100,5 +107,18 @@ describe("findRequests", () => {
         assert.deepEqual(calls, ["fearofflying:500", "flying:500"])
         assert.deepEqual(found.searched, [{subreddit: "fearofflying", term: "*", found: 2}, {subreddit: "flying", term: "*", found: 2}])
         assert.deepEqual(found.candidates.map((c) => c.id), ["a"])
+    })
+
+    it("says when a subreddit had more than it read, and how far back it got", async () => {
+        const source: PostSource = {
+            name:        "archive",
+            searchPosts: async () => [],
+            scan:        async (_subreddit, _since, max) => [post("a", "Is there an app that predicts turbulence?", 2), post("b", "Turbulence today", 9)].slice(0, max)
+        }
+        const found = await findRequests(source, {subreddits: ["fearofflying"], terms: ["turbulence"], since: "30d", maxScan: 2})
+        assert.equal(found.searched[0]!.capped, true)
+        assert.equal(found.searched[0]!.oldest!.slice(0, 10), new Date(Date.now() - 9 * 86_400_000).toISOString().slice(0, 10))
+        const roomy = await findRequests(source, {subreddits: ["fearofflying"], terms: ["turbulence"], since: "30d", maxScan: 50})
+        assert.equal(roomy.searched[0]!.capped, undefined)
     })
 })

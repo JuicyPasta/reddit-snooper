@@ -634,8 +634,9 @@ export const TOOLS: ToolDef[] = [
             const limit = int(input, "limit", 25, 1, 500)
             return {...found, total: found.candidates.length, candidates: found.candidates.slice(0, limit)}
         },
-        text: (result: {candidates: Candidate[], errors: {subreddit: string, term: string, error: string}[]}) => [
+        text: (result: FindResult) => [
             ...result.candidates.map((c) => `[${c.score}] r/${c.subreddit} · ${c.created.slice(0, 10)} · ${c.comments ?? "?"} comments · ${c.phrases.join(", ")}${c.terms.length ? " · " + c.terms.join(", ") : ""}\n${c.title}\n${c.url}`),
+            ...result.searched.filter((s) => s.capped).map((s) => `(r/${s.subreddit}${s.term === "*" ? "" : ` "${s.term}"`}: stopped after ${s.found} posts, only back to ${s.oldest?.slice(0, 10)}. raise --max-scan to read the whole window)`),
             ...result.errors.map((e) => `(couldn't search r/${e.subreddit} for "${e.term}": ${e.error})`)
         ].join("\n\n") || "(no requests found)"
     },

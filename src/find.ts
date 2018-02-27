@@ -16,11 +16,15 @@ export interface RequestMatch {
     terms: string[]
 }
 
-// what people ask for, and up to three words in front of it ("a turbulence forecast app", "a free uv app")
+// what people ask for, and up to five words in front of it ("a turbulence forecast app", "good free or
+// minimally priced apps", "free/cheap apps"). not words that start something else: "any updates on the app",
+// "is there a way to sync my app" aren't asking for one
 const THING = String.raw`(?:apps?|tools?|websites?|sites?|programs?|extensions?|services?|trackers?|calculators?|software|platforms?)`
-const FILL = String.raw`(?:[\w'’-]+ ){0,3}?`
+const GAP_WORD = String.raw`(?!(?:to|with|on|in|about|from|by|my|your|his|her|their|our|its|i|we|it|you|he|she|they|is|are|was|were|do|does|did)\b)[\w'’/-]+`
+const FILL = String.raw`(?:${GAP_WORD} ){0,5}?`
 const ARTICLE = String.raw`(?:(?:an?y?|some|the|a good|the best|a free|an easy) )?`
 const WHO = String.raw`(?:you|y'?all|you all|you guys|people|everyone|everybody|others|folks|anyone|anybody)`
+const ASKED = String.raw`(?:any(?:one|body)|some(?:one|body)|you(?: all| guys)?|y'?all|people|folks)`
 const r = (source: string, flags = "i") => new RegExp(source, flags)
 
 // [pattern, weight, label]. the weights add up, each label counts once
@@ -28,12 +32,15 @@ const REQUEST_PATTERNS: [RegExp, number, string][] = [
     [r(String.raw`\b(?:is|are) there ${ARTICLE}${FILL}${THING}\b`), 4, "is there an app"],
     [r(String.raw`\b(?:any(?:one|body)? (?:know|recommend|have|use|tried)s? (?:of )?|any )${ARTICLE}${FILL}${THING}\b`), 3, "any app"],
     [r(String.raw`\b${THING} (?:recommendations?|suggestions?|recs?|advice)\b`), 4, "app recommendations"],
-    [r(String.raw`\brecommend(?:ations?|ed)? (?:me )?(?:for )?${ARTICLE}${FILL}${THING}\b`), 4, "recommend an app"],
+    // "I'd recommend the app" is someone answering, not asking
+    [r(String.raw`\b(?<!\b(?:i'?d|i|we|would|highly|definitely|totally|strongly|def) )recommend(?:ations?|ed)? (?:me )?(?:for )?${ARTICLE}${FILL}${THING}\b`), 4, "recommend an app"],
     [r(String.raw`\b(?:looking|searching|hunting|asking) for ${ARTICLE}${FILL}(?:${THING}|ways? to (?:track|log|keep track|check|monitor|find|see|know))\b`), 4, "looking for an app"],
     [r(String.raw`\b(?:what|which) ${FILL}${THING}\b`), 3, "what app"],
     [r(String.raw`\bbest ${FILL}${THING}\b`), 3, "best app"],
-    [r(String.raw`^\s*(?:(?:any|an?|good|best|free|the) )*${THING} (?:for|to|that)\b`), 3, "app for"],
+    [r(String.raw`^\s*(?:(?:any|an?|good|best|free|the) )*${THING}(?: and [\w'’-]+)? (?:for|to|that)\b`), 3, "app for"],
     [r(String.raw`\bwhat (?:do|does|did|should|would) ${WHO} (?:all )?(?:use|recommend|suggest)\b`), 3, "what do you use"],
+    [r(String.raw`\b(?:(?:can|could|would|will|do|does|did) ${ASKED} (?:here )?|(?:if|whether|hoping|hope) ${ASKED} (?:here )?(?:can|could|would|might|will) )(?:please )?(?:suggest|recommend)\b`), 3, "can anyone recommend"],
+    [r(String.raw`\b${THING} (?:that )?(?:you|y'?all|you guys|people) (?:would |'d |all )?(?:recommend|suggest)\b`), 3, "apps you recommend"],
     [r(String.raw`\b(?:any|best|recommend(?:ations?)?(?: for)?|suggestions? for) (?:good |nice |quiet |late[- ]night |cheap )?(?:[\w'’-]+ )?(?:spots?|places?|caf[eé]s?|coffee shops?|bars?|restaurants?) (?:to|for|in|near|around|that|open|where)\b`), 3, "place recommendations"],
     [r(String.raw`\b(?:alternatives?|replacements?|substitutes?) (?:to|for)\b`), 2, "alternative to"],
     [r(String.raw`\b(?:does|do|did) ${WHO} (?:use|know|have|recommend|track)\b`), 2, "does anyone use"],
@@ -144,7 +151,8 @@ export interface Candidate extends PostView {
 
 export interface FindResult {
     candidates: Candidate[]
-    searched: {subreddit: string, term: string, found: number}[]
+    /** capped: it stopped at maxScan or perSearch before the start of the window, and only read back to `oldest` */
+    searched: {subreddit: string, term: string, found: number, capped?: boolean, oldest?: string}[]
     errors: {subreddit: string, term: string, error: string}[]
     source: "reddit" | "archive"
 }
@@ -161,11 +169,19 @@ export async function findRequests(source: PostSource, options: FindOptions): Pr
     const searched: FindResult["searched"] = []
     const errors: FindResult["errors"] = []
 
+    // a full page means there was probably more: say how far back it got, so the caller can raise the limit
+    const tried = (subreddit: string, term: string, posts: Post[], limit: number) => {
+        if (posts.length < limit || posts.length === 0) return {subreddit, term, found: posts.length}
+        const oldest = Math.min(...posts.map((post) => post.data.created_utc))
+        return {subreddit, term, found: posts.length, capped: true, oldest: new Date(oldest * 1000).toISOString()}
+    }
+
     for (const subreddit of options.subreddits) {
         if (source.scan) {
             try {
-                const posts = await source.scan(subreddit, since, options.maxScan ?? 2000, options.signal)
-                searched.push({subreddit, term: "*", found: posts.length})
+                const maxScan = options.maxScan ?? 2000
+                const posts = await source.scan(subreddit, since, maxScan, options.signal)
+                searched.push(tried(subreddit, "*", posts, maxScan))
                 for (const post of posts) if (!seen.has(post.data.id)) seen.set(post.data.id, post)
             } catch (err) {
                 if (options.signal?.aborted) throw err
@@ -177,7 +193,7 @@ export async function findRequests(source: PostSource, options: FindOptions): Pr
         for (const term of terms.length > 0 ? terms : ["app"]) {
             try {
                 const posts = await source.searchPosts(subreddit, term, since, perSearch, options.signal)
-                searched.push({subreddit, term, found: posts.length})
+                searched.push(tried(subreddit, term, posts, perSearch))
                 for (const post of posts) if (!seen.has(post.data.id)) seen.set(post.data.id, post)
             } catch (err) {
                 if (options.signal?.aborted) throw err
