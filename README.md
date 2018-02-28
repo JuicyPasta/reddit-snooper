@@ -261,7 +261,8 @@ await archive.comments({post: 't3_1oug31u'})                    // one thread's 
 await archive.tree('1oug31u')                                    // or as a tree, same shape reddit sends
 await archive.byId(['t3_1oug31u', 't1_abc'])
 await archive.rules(['LearnJapanese', 'fearofflying'])
-await archive.subreddit('AskNYC')                                // subscribers and such
+await archive.ruleSnapshots(['LearnJapanese', 'AskNYC'])         // the same with retrieved_on, null where it has none
+await archive.subreddit('AskNYC')                                // subscribers, the sidebar and such
 await archive.wiki('LearnJapanese', 'faq')
 ```
 
@@ -269,9 +270,9 @@ await archive.wiki('LearnJapanese', 'faq')
 
 Things to know about it:
 - scores and comment counts are from when it saw the post, usually a few minutes after it went up. Stuff deleted after that is still in it
-- its wiki copies can be months old, `retrieved_on` says when it took them
-- word searches on big subreddits time out sometimes (it says "Timeout. Maybe slow down a bit"). Snooper waits and tries again 3 times, then gives up with an `ApiError`. Pulling the window with `allPosts` and filtering it yourself works better on busy subs, that's what `find` does
-- it's someone's free service, so snooper keeps to 30 requests a minute (`requestsPerMinute`)
+- its wiki, rules and sidebar copies can be a year old, `retrieved_on` says when it took them. Some subs it has no rules for at all: `ruleSnapshots` says `null` there, which isn't the same as no rules, so read the sidebar (`subreddit`)
+- when it's busy it says "Timeout. Maybe slow down a bit" (a 422), and word searches on big subreddits time out the same way. Snooper waits 5s, 10s, 20s and then a whole minute, trying again after each (a 429 waits until its window resets instead, up to a minute). The last wait is long because the archive has bad minutes, and most of what failed after 20s went through a minute later. A call stops retrying once it's taken 2.5 minutes, so the worst case is about 3.5 minutes and an `ApiError`. `retryBaseMs` and `retryBudgetMs` change that. Pulling the window with `allPosts` and filtering it yourself works better on busy subs, that's what `find` does
+- it's someone's free service, so snooper keeps to 30 requests a minute (`requestsPerMinute`). Pass `sharedLimitDir` and every process using that folder keeps to it together: they book their turns in a small file there (`archive-limit.json`, plus a lock file that lives for a few milliseconds). A lock left by a process that crashed gets cleared, so it can't wedge the rest. The command line tool and the mcp server do this with their config folder, so three agents and two mcp servers reading at once still add up to 30 a minute
 
 
 ## Finding people asking for something

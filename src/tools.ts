@@ -92,7 +92,9 @@ export class ToolContext {
         this.#archive ??= new Archive({
             url:               this.env.REDDIT_SNOOPER_ARCHIVE_URL || undefined,
             requestsPerMinute: Number(this.env.REDDIT_SNOOPER_ARCHIVE_RPM) || undefined,
-            retryBaseMs:       Number(this.env.REDDIT_SNOOPER_ARCHIVE_RETRY_MS) || undefined
+            retryBaseMs:       Number(this.env.REDDIT_SNOOPER_ARCHIVE_RETRY_MS) || undefined,
+            // every cli run and mcp server with this config folder keeps to one rate limit together
+            sharedLimitDir:    this.home
         })
         return this.#archive
     }
