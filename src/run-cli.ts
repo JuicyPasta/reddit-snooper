@@ -183,8 +183,10 @@ function usage(): string {
 
 function flagHelp(name: string, schema: Schema, required: boolean): string {
     const value = schema.type === "boolean" ? "" : schema.type === "array" ? " a,b" : schema.type === "integer" ? " n" : schema.enum ? ` ${schema.enum.join("|")}` : " text"
-    const fallback = schema.default !== undefined && schema.type !== "boolean" ? ` (default ${schema.default})` : ""
-    return `  --${kebab(name)}${value}${required ? " (required)" : ""}\n      ${schema.description}${fallback}`
+    const range = schema.minimum !== undefined && schema.maximum !== undefined ? `${schema.minimum} to ${schema.maximum}` : ""
+    const fallback = schema.default !== undefined && schema.type !== "boolean" ? `default ${schema.default}` : ""
+    const notes = [range, fallback].filter(Boolean).join(", ")
+    return `  --${kebab(name)}${value}${required ? " (required)" : ""}\n      ${schema.description}${notes ? ` (${notes})` : ""}`
 }
 
 function toolHelp(tool: ToolDef): string {
@@ -470,7 +472,8 @@ export async function runCli(argv: readonly string[], partial: Partial<CliIO> = 
             input["dryRun"] = last(parsed.flags, "yes") !== "true"
             if (input["dryRun"]) io.stderr.write("dry run, nothing sent: add --yes to send it\n")
         }
-        print(await tool.run(ctx, input), tool.text)
+        // progress goes to stderr, so stdout stays the result
+        print(await tool.run(ctx, input, undefined, {log: (line) => io.stderr.write(line + "\n")}), tool.text)
         return 0
     } catch (err) {
         const error = err as Error & {problems?: unknown[]}

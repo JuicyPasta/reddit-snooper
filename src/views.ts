@@ -6,6 +6,9 @@ import type {Comment, CommentData, Post, PostData} from "./types.ts"
 
 export const REDDIT = "https://www.reddit.com"
 
+/** reddit stops taking comments and votes on posts this old (a subreddit can turn that off, few do) */
+export const ARCHIVE_AFTER_DAYS = 180
+
 /** a post, flattened */
 export interface PostView {
     kind: "post"
@@ -23,7 +26,7 @@ export interface PostView {
     textChars?: number      // how long the full text is, when it got cut
     flair?: string
     locked?: boolean
-    archived?: boolean      // too old to comment on
+    archived?: boolean      // too old to comment on: reddit said so, or it's over 180 days old
     removed?: boolean       // removed by mods or reddit, or deleted
     nsfw?: boolean
     stickied?: boolean
@@ -100,7 +103,8 @@ export function postView(post: Post | PostData, options: ViewOptions = {}): Post
     if (typeof data.selftext === "string" && data.selftext) Object.assign(view, cut(data.selftext, options.maxText ?? 4000))
     if (typeof data.link_flair_text === "string" && data.link_flair_text) view.flair = data.link_flair_text
     if (data.locked === true) view.locked = true
-    if (data.archived === true) view.archived = true
+    // the archive copies a post minutes after it goes up, so its `archived` is almost always false: go by age too
+    if (data.archived === true || Date.now() / 1000 - data.created_utc > ARCHIVE_AFTER_DAYS * 86_400) view.archived = true
     if (isRemoved(data.selftext, data.author, data.removed_by_category)) view.removed = true
     if (data.over_18 === true) view.nsfw = true
     if (data.stickied === true) view.stickied = true
@@ -195,6 +199,8 @@ export interface ThreadView {
     comments: CommentView[]
     notShown: number
     source: "reddit" | "archive"
+    /** what to keep in mind about this copy, e.g. that the archive can't see a lock that came later */
+    note?: string
 }
 
 /** a thread as plain text, the cheapest way for a model to read one */
@@ -202,6 +208,7 @@ export function threadText(thread: ThreadView): string {
     const {post} = thread
     const lines = [
         `r/${post.subreddit} · u/${post.author} · ${post.created.slice(0, 10)} · ${post.score ?? "?"} points · ${post.comments ?? "?"} comments${post.locked ? " · LOCKED" : ""}${post.archived ? " · ARCHIVED" : ""}${post.removed ? " · REMOVED" : ""}`,
+        ...(thread.note ? [`(${thread.note})`] : []),
         post.title,
         ...(post.link ? [post.link] : []),
         ...(post.text ? ["", post.text] : []),
@@ -221,7 +228,7 @@ export function threadText(thread: ThreadView): string {
 /** a list of posts or comments as plain text, one block each */
 export function listText(items: readonly (PostView | CommentView)[]): string {
     return items.map((item) => item.kind === "post"
-        ? `r/${item.subreddit} · ${item.created.slice(0, 10)} · ${item.score ?? "?"} pts · ${item.comments ?? "?"} comments${item.locked ? " · LOCKED" : ""}\n${item.title}\n${item.url}${item.text ? "\n" + item.text.slice(0, 280).replace(/\s+/g, " ") : ""}`
+        ? `r/${item.subreddit} · ${item.created.slice(0, 10)} · ${item.score ?? "?"} pts · ${item.comments ?? "?"} comments${item.locked ? " · LOCKED" : ""}${item.archived ? " · ARCHIVED" : ""}${item.removed ? " · REMOVED" : ""}\n${item.title}\n${item.url}${item.text ? "\n" + item.text.slice(0, 280).replace(/\s+/g, " ") : ""}`
         : `r/${item.subreddit} · u/${item.author} · ${item.created.slice(0, 10)} · ${item.score ?? "?"} pts\n${item.text.slice(0, 400).replace(/\s+/g, " ")}\n${item.url}`
     ).join("\n\n")
 }

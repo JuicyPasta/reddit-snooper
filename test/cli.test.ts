@@ -48,7 +48,11 @@ describe("cli, reading", () => {
         const help = await cli(world, ["help"])
         assert.equal(help.code, 0)
         for (const command of ["search", "thread", "find", "rules", "reply", "submit", "auth", "mcp", "ledger"]) assert.match(help.out, new RegExp(`\\n  ${command} `))
-        assert.match((await cli(world, ["help", "find"])).out, /--terms a,b/)
+        const find = (await cli(world, ["help", "find"])).out
+        assert.match(find, /--terms a,b/)
+        assert.match(find, /--limit n\n\s+how many results to return \(1 to 500, default 25\)/)
+        assert.match(find, /--terms-optional\n/)
+        assert.match((await cli(world, ["help", "search"])).out, /double quotes/)
         assert.match((await cli(world, ["reply", "--help"])).out, /--yes\n\s+send it/)
         assert.equal((await cli(world, ["--version"])).out, VERSION + "\n")
     })
@@ -65,10 +69,11 @@ describe("cli, reading", () => {
         assert.ok(Number(asked.get("after")) > Date.now() / 1000 - 8 * 86_400)
 
         const rules = await cli(world, ["rules", "fearofflying", "--text"])
-        assert.match(rules.out, /r\/fearofflying\n {2}1\. Advertising\/solicitation \[all\]\n {5}Do not advertise/)
+        assert.match(rules.out, /r\/fearofflying \(the archive's copy from 2025-01-22\)\n {2}1\. Advertising\/solicitation \[all\]\n {5}Do not advertise/)
 
         const about = await cli(world, ["subreddit", "fearofflying"])
         assert.equal(about.json["subreddit"].subscribers, 52_000)
+        assert.equal(about.json["subreddit"].sidebar, "## Rules\n\n1. Be kind\n2. No advertising")
 
         const comments = await cli(world, ["comments", "turbli", "--subreddit", "fearofflying"])
         assert.equal(comments.json["comments"][0].author, "pilot_pete")
@@ -89,6 +94,54 @@ describe("cli, reading", () => {
         assert.equal(world.archive.requests.at(-1)!.url.searchParams.get("parent_id"), "t1_c1")
     })
 
+    it("matches a phrase in double quotes exactly, and other words anywhere", async () => {
+        world = await fakeWorld()
+        const phrase = await cli(world, ["search", '"turbulence app"', "--subreddit", "fearofflying"])
+        assert.equal(phrase.code, 0, phrase.out)
+        assert.deepEqual(phrase.json["posts"].map((post: {id: string}) => post.id), ["lock1"])
+        assert.deepEqual(phrase.json["phrases"], ["turbulence app"])
+        assert.equal(phrase.json["scanned"], 2)
+        assert.equal(world.archive.requests.at(-1)!.url.searchParams.get("query"), "turbulence app")
+
+        const words = await cli(world, ["search", "turbulence app", "--subreddit", "fearofflying"])
+        assert.deepEqual(words.json["posts"].map((post: {id: string}) => post.id), ["abc12", "lock1"])
+        assert.equal(words.json["phrases"], undefined)
+    })
+
+    it("dates the archive's rules, and says when it has none instead of an empty list", async () => {
+        world = await fakeWorld()
+        const rules = await cli(world, ["rules", "fearofflying", "r/nope"])
+        assert.equal(rules.json["rules"]["fearofflying"][0].name, "Advertising/solicitation")
+        assert.equal(rules.json["retrieved"]["fearofflying"], "2025-01-22T09:30:11Z")
+        assert.equal(rules.json["rules"]["nope"], null)
+        assert.deepEqual(rules.json["notes"], ["the archive has no rules for r/nope, read its sidebar on reddit: https://www.reddit.com/r/nope/"])
+        const text = await cli(world, ["rules", "nope", "--text"])
+        assert.equal(text.out, "r/nope\n  the archive has no rules for r/nope, read its sidebar on reddit\n")
+    })
+
+    it("looks up several subreddits at once, sidebars included", async () => {
+        world = await fakeWorld()
+        const ran = await cli(world, ["subreddit", "fearofflying", "r/LearnJapanese", "nosuchsub"])
+        assert.equal(ran.code, 0, ran.out)
+        assert.deepEqual(ran.json["subreddits"].map((sub: {name: string}) => sub.name), ["fearofflying", "LearnJapanese"])
+        assert.deepEqual(ran.json["missing"], ["nosuchsub"])
+        assert.equal(ran.json["subreddits"][1].sidebar, "Self promotion goes in the weekly thread")
+        assert.equal(ran.json["subreddits"][0].submitText, "Read the FAQ first")
+        assert.equal(ran.json["subreddits"][0].retrieved, "2026-11-25T07:42:09Z")
+        const text = await cli(world, ["subreddit", "fearofflying", "--text", "--max-text", "9"])
+        assert.match(text.out, /^r\/fearofflying · 52000 subscribers · public · the archive's copy from 2026-11-25\nOvercoming the fear of flying\n\nsidebar:\n## Rules\n …\n\nsubmit page:\nRead the  …\nhttps:\/\/www\.reddit\.com\/r\/fearofflying\/\n$/)
+        assert.equal((await cli(world, ["subreddit", "nosuchsub"])).code, 2)
+    })
+
+    it("says a thread is archived by its age, and that the archive's copy can be behind", async () => {
+        world = await fakeWorld()
+        const fresh = await cli(world, ["thread", "t3_abc12"])
+        assert.equal(fresh.json["post"].archived, undefined)
+        assert.match(fresh.json["note"], /^the archive's copy: a lock or removal after that doesn't show here/)
+        const old = await cli(world, ["thread", "t3_old01", "--text"])
+        assert.match(old.out, /^r\/fearofflying · u\/nervous_flyer · .* · ARCHIVED\n\(the archive's copy: a lock or removal after that doesn't show here, open it on reddit before replying\)\nTurbulence forecast app\?/)
+    })
+
     it("finds people asking", async () => {
         world = await fakeWorld()
         const found = await cli(world, ["find", "fearofflying", "--terms", "turbulence", "--since", "7d"])
@@ -97,8 +150,55 @@ describe("cli, reading", () => {
         assert.deepEqual(found.json["searched"], [{subreddit: "fearofflying", term: "*", found: 2}])
 
         const all = await cli(world, ["find", "fearofflying", "--terms", "turbulence", "--include-closed", "--text"])
-        assert.match(all.out, /^\[\d+\] r\/fearofflying · .* · is there an app/m)
+        assert.match(all.out, /^\[\d+\] r\/fearofflying · .* · 5 pts · .* · is there an app/m)
         assert.match(all.out, /Any turbulence app recommendations\?/)
+    })
+
+    it("keeps the upvotes in score and puts how clearly it asks in requestScore", async () => {
+        world = await fakeWorld()
+        const found = await cli(world, ["find", "fearofflying", "--terms", "turbulence"])
+        assert.equal(found.json["candidates"][0].score, 5)
+        assert.ok(found.json["candidates"][0].requestScore >= 4)
+    })
+
+    it("shows each page on stderr, and keeps what a scan read before the archive stopped answering", async () => {
+        world = await fakeWorld()
+        const ran = await cli(world, ["find", "bigsub", "fearofflying", "--terms", "turbulence", "--since", "30d"])
+        assert.equal(ran.code, 0, ran.out + ran.err)
+        assert.deepEqual(ran.json["candidates"].map((c: {id: string}) => c.id).sort(), ["abc12", "big7"])
+        const big = ran.json["searched"].find((s: {subreddit: string}) => s.subreddit === "bigsub")
+        assert.equal(big.failed, true)
+        assert.equal(big.found, 100)
+        assert.match(big.oldest, /^\d{4}-\d\d-\d\dT/)
+        assert.match(ran.json["errors"][0].error, /422.*slow down/)
+        // one line per page, and one for the failure, all on stderr
+        assert.match(ran.err, /^r\/bigsub: read 100 posts, back to \d{4}-\d\d-\d\d$/m)
+        assert.match(ran.err, /^r\/bigsub: stopped after 100 posts, back to \d{4}-\d\d-\d\d: the archive said no to \/api\/posts\/search \(422\)/m)
+        assert.match(ran.err, /^r\/fearofflying: read 2 posts, back to /m)
+        assert.ok(!ran.out.includes("read 100 posts"))
+
+        const text = await cli(world, ["find", "bigsub", "--terms", "turbulence", "--text"])
+        assert.match(text.out, /^\[\d+\] r\/bigsub /)
+        assert.match(text.out, /\(r\/bigsub: the archive stopped answering after 100 posts, back to \d{4}-\d\d-\d\d; those are scored above: /)
+    })
+
+    it("fails a find that couldn't read anything, with exit code 1 and the reasons on stderr", async () => {
+        world = await fakeWorld()
+        const ran = await cli(world, ["find", "busy", "--terms", "turbulence"])
+        assert.equal(ran.code, 1, ran.out)
+        assert.equal(ran.json["error"].type, "FindError")
+        assert.match(ran.json["error"].message, /every search failed, nothing was read/)
+        assert.match(ran.json["error"].problems[0], /^r\/busy: the archive said no .*422/)
+        assert.match(ran.err, /^r\/busy: failed: the archive said no to \/api\/posts\/search \(422\): Timeout/m)
+    })
+
+    it("counts clear asks without the terms with --terms-optional", async () => {
+        world = await fakeWorld()
+        const strict = await cli(world, ["find", "fearofflying", "--terms", "anxiety"])
+        assert.deepEqual(strict.json["candidates"], [])
+        const loose = await cli(world, ["find", "fearofflying", "--terms", "anxiety", "--terms-optional"])
+        assert.deepEqual(loose.json["candidates"].map((c: {id: string}) => c.id), ["abc12"])
+        assert.deepEqual(loose.json["candidates"][0].terms, [])
     })
 
     it("says what's wrong with the input, with exit code 2", async () => {

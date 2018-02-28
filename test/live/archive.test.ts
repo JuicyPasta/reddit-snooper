@@ -7,7 +7,7 @@ import {fileURLToPath} from "node:url"
 import {describe, it} from "node:test"
 import {Archive, findRequests, flattenComments, postView, type PostSource} from "../../src/index.ts"
 
-const archive = new Archive({userAgent: "node:reddit-snooper-live-tests:v2.1.0 (by /u/juicypasta)"})
+const archive = new Archive({userAgent: "node:reddit-snooper-live-tests:v2.2.0 (by /u/juicypasta)"})
 const CLI = fileURLToPath(new URL("../../dist/esm/cli.js", import.meta.url))
 const slow = {timeout: 180_000}
 
@@ -74,17 +74,17 @@ describe("live: the archive", () => {
         const source: PostSource = {
             name:        "archive",
             searchPosts: (sub, term, since, limit, signal) => archive.posts({subreddit: sub, query: term, after: since, limit, signal}),
-            scan:        (sub, since, max, signal) => archive.allPosts({subreddit: sub, after: since, max, signal})
+            scan:        (sub, since, max, signal, onPage) => archive.allPosts({subreddit: sub, after: since, max, signal, onPage})
         }
         const found = await findRequests(source, {subreddits: ["fearofflying"], terms: ["turbulence", "turbulent", "bumpy"], since: "60d", includeClosed: true})
         assert.deepEqual(found.errors, [])
         assert.ok(found.searched[0]!.found > 100, `read ${found.searched[0]!.found} posts`)
         for (const candidate of found.candidates) {
-            assert.ok(candidate.score >= 4)
+            assert.ok(candidate.requestScore >= 4)
             assert.ok(candidate.terms.length > 0)
             assert.equal(candidate.subreddit.toLowerCase(), "fearofflying")
         }
-        console.log(`  ${found.candidates.length} requests in ${found.searched[0]!.found} posts:\n` + found.candidates.slice(0, 5).map((c) => `  [${c.score}] ${c.title}`).join("\n"))
+        console.log(`  ${found.candidates.length} requests in ${found.searched[0]!.found} posts:\n` + found.candidates.slice(0, 5).map((c) => `  [${c.requestScore}] ${c.title}`).join("\n"))
     })
 })
 

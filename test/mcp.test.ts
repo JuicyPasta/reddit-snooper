@@ -14,6 +14,8 @@ afterEach(async () => {
 
 type Reply = {id?: number | string | null, result?: any, error?: {code: number, message: string}}
 
+let logged: string[] = []
+
 // sends everything, closes the input, gives back the replies by id
 async function session(w: World, messages: (object | string)[], readOnly = false): Promise<{byId: Map<unknown, Reply>, all: Reply[]}> {
     const input = new PassThrough()
@@ -27,7 +29,10 @@ async function session(w: World, messages: (object | string)[], readOnly = false
             buffered = lines.pop()!
             for (const line of lines) if (line) all.push(JSON.parse(line) as Reply)
         }},
-        log:     {write: () => true},
+        log:     {write: (text: string) => {
+            logged.push(text)
+            return true
+        }},
         context: new ToolContext({env: w.env, home: w.home}),
         readOnly
     })
@@ -90,6 +95,23 @@ describe("mcp server", () => {
         assert.match(text(byId.get(2)!), /^r\/fearofflying · u\/nervous_flyer/)
         assert.equal(JSON.parse(text(byId.get(3)!)).candidates[0].id, "abc12")
         assert.equal(JSON.parse(text(byId.get(4)!)).rules.fearofflying[0].name, "Advertising/solicitation")
+    })
+
+    it("keeps find's progress out of its replies and its log, and fails a find that read nothing", async () => {
+        world = await fakeWorld()
+        logged = []
+        const {byId, all} = await session(world, [
+            call(1, "find", {subreddits: ["bigsub"], terms: ["turbulence"]}),
+            call(2, "find", {subreddits: ["busy"], terms: ["turbulence"]})
+        ])
+        assert.equal(all.length, 2)
+        const partial = JSON.parse(text(byId.get(1)!))
+        assert.equal(byId.get(1)!.result.isError, false)
+        assert.equal(partial.searched[0].failed, true)
+        assert.deepEqual(partial.candidates.map((c: {id: string}) => c.id), ["big7"])
+        assert.equal(byId.get(2)!.result.isError, true)
+        assert.match(text(byId.get(2)!), /^FindError: every search failed, nothing was read.*\n- r\/busy: the archive said no/s)
+        assert.ok(!logged.join("").includes("posts, back to"), logged.join(""))
     })
 
     it("gives tool failures back as errors the model can read", async () => {

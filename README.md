@@ -37,6 +37,7 @@ reddit-snooper thread https://www.reddit.com/r/redditdev/comments/1oug31u/ --tex
 - [Credentials for the command and the server](#credentials-for-the-command-and-the-server)
 - [Getting a refresh token](#getting-a-refresh-token)
 - [Api](#reddit-api-snooperapi)
+- [Upgrading from 2.1](#upgrading-from-21)
 - [Upgrading from 1.x](#upgrading-from-1x)
 
 ## Setup and Configuration
@@ -269,7 +270,8 @@ await archive.wiki('LearnJapanese', 'faq')
 `after` and `before` take a Date, an ISO date, unix seconds, or how long ago: `'30d'`, `'12h'`, `'2w'`.
 
 Things to know about it:
-- scores and comment counts are from when it saw the post, usually a few minutes after it went up. Stuff deleted after that is still in it
+- scores and comment counts are from when it saw the post, usually a few minutes after it went up. Stuff deleted after that is still in it, and a lock or a removal after that doesn't show, so open a thread on reddit before you reply to it
+- the copy's own `archived` is almost always false for the same reason, so snooper calls a post archived once it's over 180 days old (reddit's cutoff, a few subs turn it off)
 - its wiki, rules and sidebar copies can be a year old, `retrieved_on` says when it took them. Some subs it has no rules for at all: `ruleSnapshots` says `null` there, which isn't the same as no rules, so read the sidebar (`subreddit`)
 - when it's busy it says "Timeout. Maybe slow down a bit" (a 422), and word searches on big subreddits time out the same way. Snooper waits 5s, 10s, 20s and then a whole minute, trying again after each (a 429 waits until its window resets instead, up to a minute). The last wait is long because the archive has bad minutes, and most of what failed after 20s went through a minute later. A call stops retrying once it's taken 2.5 minutes, so the worst case is about 3.5 minutes and an `ApiError`. `retryBaseMs` and `retryBudgetMs` change that. Pulling the window with `allPosts` and filtering it yourself works better on busy subs, that's what `find` does
 - it's someone's free service, so snooper keeps to 30 requests a minute (`requestsPerMinute`). Pass `sharedLimitDir` and every process using that folder keeps to it together: they book their turns in a small file there (`archive-limit.json`, plus a lock file that lives for a few milliseconds). A lock left by a process that crashed gets cleared, so it can't wedge the rest. The command line tool and the mcp server do this with their config folder, so three agents and two mcp servers reading at once still add up to 30 a minute
@@ -287,10 +289,14 @@ const {candidates} = await findRequests({
     scan: (sub, since, max) => archive.allPosts({subreddit: sub, after: since, max}) // optional, reads each sub once
 }, {subreddits: ['fearofflying', 'flying'], terms: ['turbulence', 'bumpy'], since: '30d'})
 
-for (const c of candidates) console.log(c.score, c.title, c.url, c.phrases) // phrases: ['is there an app', ...]
+for (const c of candidates) console.log(c.requestScore, c.title, c.url, c.phrases) // phrases: ['is there an app', ...]
 ```
 
-The title counts more than the text, and posts like "I made an app that..." or "I'd recommend the app" don't count as asking. 4 is a clear ask (`minScore`). A busy sub can have more posts in the window than `maxScan` (2000): then its entry in `searched` has `capped: true` and `oldest`, how far back it actually got, so raise `maxScan` or shorten `since`. Or just `reddit-snooper find`, below. If you answer with your own thing, say you made it.
+`requestScore` is how clearly it asks, 4 is a clear ask (`minScore`). `score` is still the post's upvotes like everywhere else. The title counts more than the text, an app, tool, site, game, resource or place all count as the thing being asked for, and a few things don't count as asking: "I'd recommend the app", food questions that just happen to say "does anyone have", and launch posts. Those last ones get `maker: true` and score 0 ("[Dev]" or a price in the title, "I made", "I'm the solo dev", a store link with any of that, "would love your feedback"...).
+
+A post has to mention one of your terms. Terms are a blunt gate though: "how do you guys track when you eat out" doesn't say "calorie app". `termsOptional: true` lets a clear ask through without them (the terms still add to the score), and no terms at all scores on the asking alone.
+
+A busy sub can have more posts in the window than `maxScan` (2000): then its entry in `searched` has `capped: true` and `oldest`, how far back it actually got, so raise `maxScan` or shorten `since`. If the archive stops answering partway, the posts it already read still get scored, and that entry has `failed: true` and `oldest` too (`errors` says why). `onProgress` gets a call per page if you want to show it. Or just `reddit-snooper find`, below. If you answer with your own thing, say you made it.
 
 
 ## Posting (snooper.post)
@@ -371,10 +377,11 @@ npm link            # puts reddit-snooper on your PATH, or run node dist/esm/cli
 ``` bash
 reddit-snooper find fearofflying flying --terms turbulence,bumpy --since 30d --text
 reddit-snooper thread https://www.reddit.com/r/redditdev/comments/1oug31u/ --text --max-comments 50
-reddit-snooper search 'injection site' --subreddit Zepbound --since 30d
+reddit-snooper search 'injection site' --subreddit Zepbound --since 30d        # both words, anywhere
+reddit-snooper search '"photo a day"' --subreddit beyondthebump --since 90d   # that phrase
 reddit-snooper comments shotsy --subreddit Zepbound --since 90d
 reddit-snooper rules LearnJapanese fearofflying --text
-reddit-snooper subreddit AskNYC
+reddit-snooper subreddit AskNYC LearnJapanese --text                         # sidebars too
 reddit-snooper wiki LearnJapanese faq
 
 reddit-snooper reply https://www.reddit.com/r/... --text-file reply.md        # a dry run: what the guard says
@@ -387,6 +394,9 @@ reddit-snooper help find
 - reads go to reddit's api when there are keys and to the archive when there aren't. `--source reddit|archive` picks
 - writing is a dry run unless you add `--yes`. Long text comes from a file with `--text-file` (`-` is stdin)
 - exit codes: 0 ok, 1 something failed, 2 bad input, 3 the guard said no, 4 needs credentials. Errors come out as `{"error": {"type", "message", "problems"}}`
+- `search` matches each word on its own, anywhere in the post. Put a phrase in double quotes (inside single quotes, so the shell keeps them) to match it exactly
+- `find` prints a line per page on stderr (`r/AskNYC: read 600 posts, back to 2026-11-20`) so a long scan doesn't look hung, and one line for each subreddit it couldn't finish. What it read before that still counts and it exits 0. If it couldn't read anything at all it exits 1 with the reasons, instead of an empty list that looks like nobody's asking
+- `help <command>` says what each flag takes, ranges and defaults included
 - links work in any form people paste them: www, old, share links (`/r/sub/s/...`), redd.it, a `t3_`/`t1_` name or a bare post id
 
 
@@ -538,6 +548,15 @@ await snooper.api.patch('/api/v1/me/prefs/', {
     over_18: false
 })
 ```
+
+
+## Upgrading from 2.1
+- `find`'s results keep reddit's upvotes in `score`. The request score that used to be in `score` is `requestScore` now
+- `rules` from the archive gives `null` for a subreddit it has no rules for (it used to be an empty list), with a line in `notes`, plus `retrieved` with when it copied the rest
+- `subreddit` takes several names. One name still gives back `subreddit` (now with `sidebar`, `submitText` and `retrieved`), several give `subreddits` and `missing`
+- posts over 180 days old come back `archived: true` even when the archive's copy says otherwise
+- `find` throws (the command exits 1) when every subreddit failed and nothing got read
+- the archive retries four times instead of three, the last after a minute, and the command line tool and the mcp server share one rate limit through their config folder
 
 
 ## Upgrading from 1.x

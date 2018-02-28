@@ -79,4 +79,13 @@ describe("views", () => {
         assert.match(text, /\n  - u\/a1 \(OP\)/)
         assert.match(listText([post]), /the title\nhttps:\/\/www\.reddit\.com\/r\/x\/comments\/p\/\nbody/)
     })
+
+    it("calls a post archived once it's over 180 days old, whatever the archive's copy says", () => {
+        const at = (days: number) => postView({id: "p", subreddit: "x", title: "t", author: "a", created_utc: Date.now() / 1000 - days * 86_400, archived: false, is_self: true, selftext: ""} as never)
+        assert.equal(at(179).archived, undefined)
+        assert.equal(at(181).archived, true)
+        assert.match(listText([at(181)]), /^r\/x · .* comments · ARCHIVED\n/)
+        const thread = threadText({post: at(181), comments: [], notShown: 0, source: "archive", note: "the archive's copy: a lock or removal after that doesn't show here"})
+        assert.match(thread, /· ARCHIVED\n\(the archive's copy: a lock or removal after that doesn't show here\)\nt\n/)
+    })
 })

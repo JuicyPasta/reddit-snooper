@@ -16,6 +16,21 @@ export const POST = {
 
 export const LOCKED = {...POST, id: "lock1", name: "t3_lock1", title: "Any turbulence app recommendations?", locked: true, permalink: "/r/fearofflying/comments/lock1/x/"}
 
+// over 180 days old: reddit has archived it, though the archive's copy says archived: false
+export const OLD = {...POST, id: "old01", name: "t3_old01", title: "Turbulence forecast app?", created_utc: NOW - 200 * 86_400, permalink: "/r/fearofflying/comments/old01/x/"}
+
+// r/bigsub: a first page of 100 posts, then the archive says slow down for good. r/busy says it from the start
+const BIG = Array.from({length: 100}, (_, i) => ({
+    ...POST, id: `big${i}`, name: `t3_big${i}`, subreddit: "bigsub", created_utc: NOW - 3_600 * (i + 1), selftext: "",
+    title: i === 7 ? "Is there an app that predicts turbulence?" : `post ${i}`, permalink: `/r/bigsub/comments/big${i}/x/`
+}))
+const SLOW_DOWN = {status: 422, body: {error: "Timeout. Maybe slow down a bit"}}
+
+const SUBREDDITS: Record<string, Record<string, unknown>> = {
+    fearofflying:  {display_name: "fearofflying", subscribers: 52_000, public_description: "Overcoming the fear of flying", description: "## Rules\n\n1. Be kind\n2. No advertising", submit_text: "Read the FAQ first", created_utc: 1_300_000_000, over18: false, subreddit_type: "public", retrieved_on: 1_795_592_529},
+    learnjapanese: {display_name: "LearnJapanese", subscribers: 1_200_000, public_description: "Learning Japanese", description: "Self promotion goes in the weekly thread", submit_text: "", created_utc: 1_200_000_000, over18: false, subreddit_type: "public", retrieved_on: 1_795_592_529}
+}
+
 const comment = (id: string, parent: string, author: string, body: string, replies: unknown[] = [], extra: Record<string, unknown> = {}) => ({
     kind: "t1",
     data: {id, name: `t1_${id}`, link_id: "t3_abc12", parent_id: parent, subreddit: "fearofflying", author, created_utc: NOW - 80_000, score: 3, body, replies: replies.length ? {kind: "Listing", data: {children: replies}} : "", ...extra}
@@ -32,11 +47,13 @@ const archiveHandler: Handler = (req) => {
     switch (req.url.pathname) {
         case "/api/posts/search": {
             if (!p.get("subreddit") && !p.get("author")) return {status: 400, body: {error: "subreddit or author required"}}
+            if (p.get("subreddit") === "busy") return SLOW_DOWN
+            if (p.get("subreddit") === "bigsub") return p.get("before") ? SLOW_DOWN : {body: {data: BIG}}
             const before = Number(p.get("before") ?? Infinity)
             return {body: {data: [POST, LOCKED].filter((post) => post.created_utc < before && (!p.get("subreddit") || p.get("subreddit") === "fearofflying"))}}
         }
         case "/api/posts/ids":
-            return {body: {data: [POST, LOCKED].filter((post) => (p.get("ids") ?? "").split(",").includes(post.id))}}
+            return {body: {data: [POST, LOCKED, OLD].filter((post) => (p.get("ids") ?? "").split(",").includes(post.id))}}
         case "/api/comments/ids":
             return {body: {data: (p.get("ids") ?? "").split(",").includes("c1") ? [{...COMMENTS[0]!.data, replies: ""}] : []}}
         case "/api/comments/tree":
@@ -44,9 +61,11 @@ const archiveHandler: Handler = (req) => {
         case "/api/comments/search":
             return {body: {data: [{...COMMENTS[0]!.data, replies: ""}]}}
         case "/api/subreddits/rules":
-            return {body: {data: [{subreddit: "fearofflying", rules: RULES}]}}
-        case "/api/subreddits/search":
-            return {body: {data: [{display_name: "fearofflying", subscribers: 52_000, public_description: "Overcoming the fear of flying", created_utc: 1_300_000_000, over18: false, subreddit_type: "public"}]}}
+            return {body: {data: (p.get("subreddits") ?? "").toLowerCase().split(",").includes("fearofflying") ? [{subreddit: "fearofflying", rules: RULES, retrieved_on: 1_737_538_211}] : []}}
+        case "/api/subreddits/search": {
+            const sub = SUBREDDITS[(p.get("subreddit") ?? p.get("subreddit_prefix") ?? "").toLowerCase()]
+            return {body: {data: sub ? [sub] : []}}
+        }
         default:
             return null
     }
