@@ -137,11 +137,15 @@ function escapeRegex(text: string): string {
     return text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")
 }
 
-/** a term or phrase as whole words, case aside: "uv index" also matches "UV-index" */
+// scripts that don't put spaces between words, so a term there has no word edges to find
+const UNSPACED = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}\p{Script=Thai}]/u
+
+/** a term or phrase as whole words, case aside: "uv index" also matches "UV-index", and "app" matches "Apps" */
 export function termRegex(term: string): RegExp {
-    // whole words, and "uv index" also matches "uv-index"
+    // whole words, "uv index" also matches "uv-index", and the last word can be plural (people ask for "apps")
     const words = term.trim().split(/\s+/).map(escapeRegex).join("[\\s-]+")
-    return new RegExp(`(?:^|[^\\p{L}\\p{N}])${words}(?:$|[^\\p{L}\\p{N}])`, "iu")
+    if (UNSPACED.test(term)) return new RegExp(words, "iu")
+    return new RegExp(`(?:^|[^\\p{L}\\p{N}])${words}(?:e?s)?(?:$|[^\\p{L}\\p{N}])`, "iu")
 }
 
 /** how clearly a post asks for something, and whether it's about `terms` (any of them, unless termsOptional) */
@@ -172,7 +176,11 @@ export function requestIntent(title: string, text: string, terms: readonly strin
     if (hints === 1) score -= 3
 
     const matched: string[] = []
+    // "app" already finds "apps", so "apps" beside it would count the same word twice
+    const lower = terms.map((term) => term.trim().toLowerCase())
+    const plurals = new Set(lower.filter((term) => lower.some((other) => term === `${other}s` || term === `${other}es`)))
     for (const term of terms) {
+        if (plurals.has(term.trim().toLowerCase())) continue
         const regex = termRegex(term)
         if (regex.test(title)) {
             score += 2

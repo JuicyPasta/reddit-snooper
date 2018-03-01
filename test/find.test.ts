@@ -2,6 +2,27 @@
 import assert from "node:assert/strict"
 import {describe, it} from "node:test"
 import {findRequests, requestIntent, type FindProgress, type Post, type PostSource} from "../src/index.ts"
+import {termRegex} from "../src/find.ts"
+
+describe("termRegex", () => {
+    it("takes a plural on the last word, since people ask for apps", () => {
+        // --terms app missed "Apps and tips for a newbie" (r/WegovyWeightLoss, 2026-12-06)
+        const found: [string, string][] = [["app", "Apps and tips for a newbie"], ["app", "any good apps?"], ["uv index", "UV-indexes this week"],
+            ["coffee shop", "coffee shops open late"], ["turbulence forecast", "are turbulence forecasts any good"], ["app", "an app."]]
+        for (const [term, text] of found) assert.ok(termRegex(term).test(text), `${term} in ${text}`)
+    })
+
+    it("still wants whole words", () => {
+        const missed: [string, string][] = [["app", "the application form"], ["app", "an apple a day"], ["app", "appsflyer sdk"], ["uv", "uvula"]]
+        for (const [term, text] of missed) assert.ok(!termRegex(term).test(text), `${term} in ${text}`)
+    })
+
+    it("finds japanese terms inside a sentence, where words have no spaces between them", () => {
+        assert.ok(termRegex("ふりがな").test("ふりがなの読み方がわからない"))
+        assert.ok(termRegex("漢字").test("Best app for 漢字の練習?"))
+        assert.ok(!termRegex("漢字").test("kanji only"))
+    })
+})
 
 describe("requestIntent", () => {
     const asks: [string, string, string[]][] = [
@@ -156,6 +177,15 @@ describe("requestIntent on real posts", () => {
         for (const [id, title, text] of glp1) {
             const {score} = requestIntent(title, text, ["app", "apps"])
             assert.ok(score >= 9 && score <= 13, `${id} scored ${score}`)
+        }
+    })
+
+    it("counts a word once when the terms have it singular and plural", () => {
+        for (const [id, title, text] of glp1) {
+            const both = requestIntent(title, text, ["app", "apps"])
+            const one = requestIntent(title, text, ["app"])
+            assert.equal(both.score, one.score, id)
+            assert.deepEqual(both.terms, ["app"], id)
         }
     })
 
